@@ -1,0 +1,173 @@
+import { buildErrorQuestion, buildFinalReviewQuestion, buildProgressQuestion } from "./prompts.ts";
+import { buildTranscript, contentText, getLastUserRequest, isOkReply, messageHasToolCalls } from "./transcript.ts";
+import type { AdvisorConfig, AdvisorKind, AdvisorMessageDetails, AdvisorResult, TurnEventLike } from "./types.ts";
+
+export interface AutoContextLike {
+	hasUI?: boolean;
+	ui?: {
+		notify(message: string, type?: "info" | "warning" | "error"): void;
+		setStatus(key: string, text: string | undefined): void;
+	};
+	signal?: AbortSignal;
+	sessionManager: { getBranch(): any[] };
+}
+
+export interface AutoAdvisorDeps {
+	callAdvisor: (
+		ctx: any,
+		cfg: AdvisorConfig,
+		opts: { question: string; transcript: string; extraContext?: string; kind: AdvisorKind; signal?: AbortSignal },
+	) => Promise<AdvisorResult>;
+}
+
+export function makeAdvisorMessage(
+	kind: AdvisorKind,
+	label: string,
+	advice: string,
+	opts: { modelLabel: string; question?: string; instruction: string },
+): any {
+	return {
+		type: "custom_message",
+		customType: "advisor",
+		content: `[Advisor — ${label}]\n${advice}\n\n${opts.instruction}`,
+		display: true,
+		details: {
+			kind,
+			label,
+			question: opts.question,
+			answer: advice,
+			model: opts.modelLabel,
+		} satisfies AdvisorMessageDetails,
+	};
+}
+
+/** Per-run automatic trigger state machine. */
+export class AutoAdvisor {
+	private autoCallsThisRun = 0;
+	private turnsInRun = 0;
+	private finalReviewedThisRun = false;
+	private consecutiveToolErrors = 0;
+	private errorAdviceGiven = false;
+	private autoErrorNotified = false;
+
+	private readonly deps: AutoAdvisorDeps;
+
+	constructor(deps: AutoAdvisorDeps) {
+		this.deps = deps;
+	}
+
+	resetRun(): void {
+		this.autoCallsThisRun = 0;
+		this.turnsInRun = 0;
+		this.finalReviewedThisRun = false;
+		this.consecutiveToolErrors = 0;
+		this.errorAdviceGiven = false;
+		this.autoErrorNotified = false;
+	}
+
+	private notifyAutoError(ctx: AutoContextLike, error: unknown): void {
+		if (this.autoErrorNotified) return;
+		this.autoErrorNotified = true;
+		const message = error instanceof Error ? error.message : String(error);
+		if (ctx.hasUI) ctx.ui?.notify(`Auto advisor skipped: ${message}`, "warning");
+	}
+
+	async onTurnEnd(event: TurnEventLike, ctx: AutoContextLike, cfg: AdvisorConfig): Promise<any> {
+		const failedResults = event.toolResults.filter((result) => result.isError === true);
+		if (event.toolResults.length > 0) {
+			if (failedResults.length > 0) {
+				this.consecutiveToolErrors += failedResults.length;
+			} else {
+				this.consecutiveToolErrors = 0;
+				this.errorAdviceGiven = false;
+			}
+		}
+		const auto = cfg.auto;
+		if (!auto.enabled) return undefined;
+		this.turnsInRun++;
+
+		const message = event.message;
+		const isFinalAnswer =
+			event.outcome === "completed" &&
+			message?.role === "assistant" &&
+			event.toolResults.length === 0 &&
+			!messageHasToolCalls(message) &&
+			message.stopReason === "stop";
+		const newEntries: any[] = [];
+		let wantContinue = false;
+		const canCall = () => this.autoCallsThisRun < auto.maxCallsPerRun;
+		const transcript = () => buildTranscript(ctx.sessionManager.getBranch(), cfg.maxTranscriptChars);
+
+		const runAuto = async (question: string, kind: AdvisorKind, extraContext?: string): Promise<AdvisorResult | undefined> => {
+			if (ctx.hasUI) ctx.ui?.setStatus("advisor", "Advisor reviewing…");
+			this.autoCallsThisRun++;
+			try {
+				return await this.deps.callAdvisor(ctx, cfg, {
+					question,
+					transcript: transcript(),
+					extraContext,
+					kind,
+					signal: ctx.signal,
+				});
+			} catch (error) {
+				this.notifyAutoError(ctx, error);
+				return undefined;
+			} finally {
+				if (ctx.hasUI) ctx.ui?.setStatus("advisor", undefined);
+			}
+		};
+
+		if (auto.toolErrorThreshold > 0 && !this.errorAdviceGiven && this.consecutiveToolErrors >= auto.toolErrorThreshold && canCall()) {
+			this.errorAdviceGiven = true;
+			const result = await runAuto(buildErrorQuestion(failedResults), "auto-error");
+			if (result && !isOkReply(result.text)) {
+				newEntries.push(makeAdvisorMessage("auto-error", "Tool error guidance", result.text, {
+					modelLabel: result.modelLabel,
+					question: "Tool calls are failing repeatedly",
+					instruction: "Apply this guidance to fix the failing tool calls and continue the task. Do not repeat the same failing approach.",
+				}));
+				if (event.toolResults.length === 0) wantContinue = true;
+			}
+		}
+
+		if (auto.reviewFinalAnswer && isFinalAnswer && !this.finalReviewedThisRun && canCall()) {
+			this.finalReviewedThisRun = true;
+			const branch = ctx.sessionManager.getBranch();
+			const lastUserRequest = getLastUserRequest(branch);
+			const assistantAnswer = contentText(message.content);
+			const result = await runAuto(buildFinalReviewQuestion(lastUserRequest, assistantAnswer), "auto-final");
+			if (result && !isOkReply(result.text)) {
+				newEntries.push(makeAdvisorMessage("auto-final", "Final answer review", result.text, {
+					modelLabel: result.modelLabel,
+					question: "Review of the final answer",
+					instruction: "Revise your answer (or continue working if the advisor says work is missing) to address these points, then respond again.",
+				}));
+				wantContinue = true;
+			}
+		}
+
+		if (
+			!isFinalAnswer &&
+			auto.everyNTurns > 0 &&
+			this.turnsInRun % auto.everyNTurns === 0 &&
+			newEntries.length === 0 &&
+			canCall()
+		) {
+			const result = await runAuto(buildProgressQuestion(), "auto-progress");
+			if (result && !isOkReply(result.text)) {
+				newEntries.push(makeAdvisorMessage("auto-progress", "Progress review", result.text, {
+					modelLabel: result.modelLabel,
+					question: "Review of progress so far",
+					instruction: "Take this advice into account and continue the task.",
+				}));
+				if (event.toolResults.length === 0) wantContinue = true;
+			}
+		}
+
+		if (newEntries.length === 0) return undefined;
+		return {
+			entries: [...event.entries, ...newEntries],
+			...(wantContinue ? { continue: true } : {}),
+		};
+	}
+}
