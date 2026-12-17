@@ -6,7 +6,7 @@ import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { AutoAdvisor } from "./src/auto.ts";
 import { AdvisorConfigStore } from "./src/config.ts";
 import { openAdvisorConfig } from "./src/config-ui.ts";
-import { isChildProcess } from "./src/guard.ts";
+import { isChildProcess, isMainAgentContext } from "./src/guard.ts";
 import { callAdvisor } from "./src/model.ts";
 import { buildTranscript, contentText, truncate } from "./src/transcript.ts";
 import type { AdvisorMessageDetails, AdvisorToolDetails } from "./src/types.ts";
@@ -40,6 +40,7 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		if (!isMainAgentContext(ctx)) return;
 		auto.resetRun();
 		const loaded = store.get();
 		if (loaded.error && ctx.hasUI && !configErrorNotified) {
@@ -48,11 +49,13 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("before_agent_start", async (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (!isMainAgentContext(ctx)) return;
 		if (event.messageType === "user") auto.resetRun();
 	});
 
 	pi.on("turn_end", async (event, ctx) => {
+		if (!isMainAgentContext(ctx)) return undefined;
 		const { config } = store.get();
 		return auto.onTurnEnd(event as never, ctx as never, config);
 	});
@@ -60,6 +63,10 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("advisor-config", {
 		description: "Pick the advisor model and thinking level in an interactive TUI selector",
 		handler: async (_args, ctx) => {
+			if (!isMainAgentContext(ctx)) {
+				if (ctx.hasUI) ctx.ui.notify("/advisor-config is available only in the main session", "error");
+				return;
+			}
 			await openAdvisorConfig(ctx, store);
 		},
 	});
@@ -81,6 +88,13 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 		parameters: AskAdvisorParams,
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (!isMainAgentContext(ctx)) {
+				return {
+					content: [{ type: "text", text: "Advisor error: ask_advisor is available only to the main agent session." }],
+					details: { question: params.question ?? "", error: "main agent only" } satisfies AdvisorToolDetails,
+					isError: true,
+				};
+			}
 			const question = params.question?.trim();
 			if (!question) {
 				return {
@@ -137,6 +151,10 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("advisor", {
 		description: "Ask the advisor for a second opinion using the current conversation context (options: --provider <id>, --config)",
 		handler: async (args, ctx) => {
+			if (!isMainAgentContext(ctx)) {
+				if (ctx.hasUI) ctx.ui.notify("/advisor is available only in the main session", "error");
+				return;
+			}
 			const { config: cfg } = store.get();
 			let rawArgs = args.trim();
 			if (rawArgs === "config" || rawArgs === "--config") {

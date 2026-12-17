@@ -11,7 +11,7 @@ Independent advisor model extension for Pi. See [PHILOSOPHY.md](PHILOSOPHY.md) f
 - bounded per-run automatic call budget and deterministic per-run state
 - cached config read from `~/.pi/agent/advisor.json`
 - advisor output rendered as a distinct bordered card with model and question metadata
-- child/subagent processes do not register the extension
+- main visible session only: child processes do not register; child/headless runtime contexts are rejected or skipped
 
 ## Config
 

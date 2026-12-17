@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { AutoAdvisor } from "../src/auto.ts";
 import { AdvisorConfigStore, DEFAULT_CONFIG, loadConfig, saveAdvisorSettings } from "../src/config.ts";
-import { isChildProcess } from "../src/guard.ts";
+import { isChildProcess, isMainAgentContext } from "../src/guard.ts";
 import { resolveAdvisorModel } from "../src/model.ts";
 import { buildAdvisorPrompt, buildErrorQuestion, buildFinalReviewQuestion } from "../src/prompts.ts";
 import { buildTranscript, getLastUserRequest, isOkReply, messageHasToolCalls } from "../src/transcript.ts";
@@ -111,4 +111,8 @@ test("automatic trigger state machine fires once, respects budget and resets", a
 	auto.resetRun();
 	assert.equal(isChildProcess({ PI_SUBAGENT_CHILD: "1" }), true);
 	assert.equal(isChildProcess({}), false);
+	assert.equal(isMainAgentContext({ mode: "tui", hasUI: true }), true);
+	assert.equal(isMainAgentContext({ mode: "rpc", hasUI: true }), true);
+	assert.equal(isMainAgentContext({ mode: "print", hasUI: false }), false);
+	assert.equal(isMainAgentContext({ mode: "tui", hasUI: false }), false);
 });

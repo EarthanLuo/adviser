@@ -1,6 +1,7 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { THINKING_DESCRIPTIONS, THINKING_LEVELS, type AdvisorConfigStore } from "./config.ts";
+import { isMainAgentContext } from "./guard.ts";
 import type { AdvisorSelection } from "./types.ts";
 
 interface ModelOption {
@@ -44,8 +45,8 @@ function buildModelOptions(ctx: ExtensionCommandContext, available: ReturnType<E
 }
 
 export async function openAdvisorConfig(ctx: ExtensionCommandContext, store: AdvisorConfigStore): Promise<void> {
-	if (ctx.mode !== "tui") {
-		ctx.ui.notify("/advisor-config requires interactive TUI mode", "error");
+	if (!isMainAgentContext(ctx) || ctx.mode !== "tui") {
+		ctx.ui.notify("/advisor-config is available only in the main interactive session", "error");
 		return;
 	}
 	const cfg = store.get().config;
