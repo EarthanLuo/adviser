@@ -2,14 +2,31 @@ import * as path from "node:path";
 import { Type } from "typebox";
 import { DynamicBorder, getAgentDir, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import { Container, Key, Markdown, Text, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { AutoAdvisor } from "./src/auto.ts";
-import { AdvisorConfigStore } from "./src/config.ts";
+import {
+	buildToolErrorDetails,
+	buildToolSuccessDetails,
+	executeAdvisorCall,
+	formatCallSummary,
+	formatDuration,
+	formatTokens,
+	kindLabel,
+	shouldRenderEntry,
+} from "./src/calls.ts";
+import { AdvisorConfigStore, clampInt } from "./src/config.ts";
 import { openAdvisorConfig } from "./src/config-ui.ts";
 import { isChildProcess, isMainAgentContext } from "./src/guard.ts";
-import { callAdvisor } from "./src/model.ts";
+import { callAdvisor, type CallAdvisorOptions } from "./src/model.ts";
 import { buildTranscript, contentText, truncate } from "./src/transcript.ts";
-import type { AdvisorMessageDetails, AdvisorToolDetails } from "./src/types.ts";
+import type {
+	AdvisorCallAttempt,
+	AdvisorCallRecord,
+	AdvisorConfig,
+	AdvisorMessageDetails,
+	AdvisorOutcome,
+	AdvisorToolDetails,
+} from "./src/types.ts";
 
 const AskAdvisorParams = Type.Object({
 	question: Type.String({ description: "A focused question for the advisor (decision, bug, architecture, plan review, etc)" }),
@@ -20,6 +37,30 @@ const AskAdvisorParams = Type.Object({
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+function outcomeGlyph(outcome: AdvisorOutcome): string {
+	switch (outcome) {
+		case "ok":
+		case "ok-suppressed":
+			return "✓";
+		case "aborted":
+			return "◼";
+		case "empty":
+			return "∅";
+		case "error":
+			return "✗";
+	}
+}
+
+function outcomeColor(outcome: AdvisorOutcome): "success" | "error" | "warning" {
+	if (outcome === "error") return "error";
+	if (outcome === "aborted" || outcome === "empty") return "warning";
+	return "success";
+}
+
+function oneLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
 }
 
 export default function advisorExtension(pi: ExtensionAPI): void {
@@ -35,8 +76,14 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 			// Usage accounting is best-effort.
 		}
 	};
+	const callAdvisorTracked = (ctx: any, cfg: AdvisorConfig, opts: CallAdvisorOptions): Promise<AdvisorCallAttempt> =>
+		executeAdvisorCall(ctx, cfg, opts, {
+			callAdvisor: (callCtx, callCfg, callOpts) => callAdvisor(callCtx, callCfg, callOpts, recordUsage),
+			setStatus: ctx.hasUI ? (text) => ctx.ui.setStatus("advisor", text) : undefined,
+			appendRecord: (record) => pi.appendEntry("advisor-call", record),
+		});
 	const auto = new AutoAdvisor({
-		callAdvisor: (ctx, cfg, opts) => callAdvisor(ctx, cfg, opts, recordUsage),
+		callAdvisor: (ctx, cfg, opts) => callAdvisorTracked(ctx, cfg, opts),
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -105,30 +152,25 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 			}
 			const { config: cfg } = store.get();
 			const transcript = params.includeConversation === false ? "" : buildTranscript(ctx.sessionManager.getBranch(), cfg.maxTranscriptChars);
-			try {
-				if (ctx.hasUI) ctx.ui.setStatus("advisor", "Asking advisor…");
-				const result = await callAdvisor(ctx, cfg, {
-					question,
-					transcript,
-					extraContext: params.context,
-					kind: "tool",
-					signal: signal ?? ctx.signal,
-					provider: params.provider,
-				}, recordUsage);
+			const attempt = await callAdvisorTracked(ctx, cfg, {
+				question,
+				transcript,
+				extraContext: params.context,
+				kind: "tool",
+				signal: signal ?? ctx.signal,
+				provider: params.provider,
+			});
+			if (attempt.error !== undefined) {
 				return {
-					content: [{ type: "text", text: result.text }],
-					details: { question, advice: result.text, model: result.modelLabel } satisfies AdvisorToolDetails,
-				};
-			} catch (error) {
-				const message = errorText(error);
-				return {
-					content: [{ type: "text", text: `Advisor error: ${message}` }],
-					details: { question, error: message } satisfies AdvisorToolDetails,
+					content: [{ type: "text", text: `Advisor error: ${errorText(attempt.error)}` }],
+					details: buildToolErrorDetails(question, attempt),
 					isError: true,
 				};
-			} finally {
-				if (ctx.hasUI) ctx.ui.setStatus("advisor", undefined);
 			}
+			return {
+				content: [{ type: "text", text: attempt.result.text }],
+				details: buildToolSuccessDetails(question, attempt),
+			};
 		},
 
 		renderCall(args, theme) {
@@ -139,10 +181,21 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 
 		renderResult(result, { expanded }, theme) {
 			const details = result.details as AdvisorToolDetails | undefined;
-			if (details?.error) return new Text(theme.fg("error", `Advisor error: ${details.error}`), 0, 0);
+			const summary = formatCallSummary({
+				outcome: details?.outcome ?? (details?.error ? "error" : "ok"),
+				model: details?.model,
+				durationMs: details?.durationMs,
+				answerChars: details?.answerChars,
+				usage: details?.usage,
+			});
+			if (details?.error) {
+				const header = `${theme.fg("error", "✗ ")}${theme.fg("accent", "Advisor")}${theme.fg("dim", ` · ${summary}`)}`;
+				if (!expanded) return new Text(`${header} ${theme.fg("error", truncate(oneLine(details.error), 140))}`, 0, 0);
+				return new Text(`${header}\n${theme.fg("error", `Advisor error: ${details.error}`)}`, 0, 0);
+			}
 			const advice = details?.advice ?? (result.content[0]?.type === "text" ? result.content[0].text : "");
-			const header = `${theme.fg("success", "✓ ")}${theme.fg("accent", "Advisor")}${details?.model ? theme.fg("dim", ` (${details.model})`) : ""}`;
-			if (!expanded) return new Text(`${header} ${theme.fg("muted", truncate(advice.replace(/\s+/g, " "), 140))}`, 0, 0);
+			const header = `${theme.fg("success", "✓ ")}${theme.fg("accent", "Advisor")}${theme.fg("dim", ` · ${summary}`)}`;
+			if (!expanded) return new Text(`${header} ${theme.fg("muted", truncate(oneLine(advice), 140))}`, 0, 0);
 			const question = details?.question ? `\n${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(details.question, 300))}` : "";
 			return new Text(`${header}${question}\n${advice}`, 0, 0);
 		},
@@ -175,28 +228,31 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 				question = input.trim();
 			}
 			const transcript = buildTranscript(ctx.sessionManager.getBranch(), cfg.maxTranscriptChars);
-			try {
-				if (ctx.hasUI) ctx.ui.setStatus("advisor", "Asking advisor…");
-				const result = await callAdvisor(ctx, cfg, { question, transcript, kind: "manual", provider: providerOverride }, recordUsage);
-				pi.sendMessage({
-					customType: "advisor",
-					content: `Advisor response to the question "${question}":\n\n${result.text}`,
-					display: true,
-					details: {
-						kind: "manual",
-						label: "Manual",
-						question,
-						answer: result.text,
-						model: result.modelLabel,
-					} satisfies AdvisorMessageDetails,
-				}, { triggerTurn: false });
-			} catch (error) {
-				const message = errorText(error);
+			const attempt = await callAdvisorTracked(ctx, cfg, { question, transcript, kind: "manual", provider: providerOverride });
+			if (attempt.error !== undefined) {
+				const message = errorText(attempt.error);
 				if (ctx.hasUI) ctx.ui.notify(`Advisor error: ${message}`, "error");
 				else throw new Error(`Advisor error: ${message}`);
-			} finally {
-				if (ctx.hasUI) ctx.ui.setStatus("advisor", undefined);
+				return;
 			}
+			const record = attempt.record;
+			pi.sendMessage({
+				customType: "advisor",
+				content: `Advisor response to the question "${question}":\n\n${attempt.result.text}`,
+				display: true,
+				details: {
+					kind: "manual",
+					label: kindLabel("manual"),
+					callId: record.id,
+					outcome: record.outcome,
+					question,
+					answer: attempt.result.text,
+					model: attempt.result.modelLabel,
+					durationMs: record.durationMs,
+					answerChars: record.answerChars,
+					...(record.usage ? { usage: record.usage } : {}),
+				} satisfies AdvisorMessageDetails,
+			}, { triggerTurn: false });
 		},
 	});
 
@@ -205,10 +261,19 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 		const label = details?.label ?? (details?.kind === "manual" ? "Manual" : undefined);
 		const title = label ? `Advisor · ${label}` : "Advisor";
 		const answer = details?.answer ?? (typeof message.content === "string" ? message.content : contentText(message.content));
+		const summary = details
+			? formatCallSummary({
+				outcome: details.outcome ?? "ok",
+				model: details.model,
+				durationMs: details.durationMs,
+				answerChars: details.answerChars,
+				usage: details.usage,
+			})
+			: undefined;
 		const container = new Container();
 		const border = new DynamicBorder((line: string) => theme.fg("accent", line));
 		container.addChild(border);
-		container.addChild(new Text(`${theme.fg("accent", theme.bold(`◆ ${title}`))}${details?.model ? theme.fg("dim", `  (${details.model})`) : ""}`, 1, 0));
+		container.addChild(new Text(`${theme.fg("accent", theme.bold(`◆ ${title}`))}${summary ? theme.fg("dim", `  ${summary}`) : ""}`, 1, 0));
 		if (details?.question) {
 			container.addChild(new Text(`${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(details.question, expanded ? 500 : 160))}`, 1, 0));
 		}
@@ -218,5 +283,158 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 			render: (width: number) => container.render(width),
 			invalidate: () => container.invalidate(),
 		};
+	});
+
+	pi.registerEntryRenderer<AdvisorCallRecord>("advisor-call", (entry, { expanded }, theme) => {
+		const record = entry.data;
+		if (!record || !shouldRenderEntry(record)) return undefined;
+		const glyph = outcomeGlyph(record.outcome);
+		const color = outcomeColor(record.outcome);
+		const summary = formatCallSummary(record);
+		const title = `${theme.fg("accent", theme.bold(`◆ ${record.label}`))} ${theme.fg("dim", record.id)} ${theme.fg(color, `${glyph} ${summary}`)}`;
+		if (!expanded) {
+			const lines: string[] = [title];
+			if (record.question) lines.push(`${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(oneLine(record.question), 120))}`);
+			if (record.error) lines.push(theme.fg("error", `Error: ${truncate(oneLine(record.error), 160)}`));
+			else if (record.answer) lines.push(`${theme.fg("dim", "A: ")}${theme.fg("muted", truncate(oneLine(record.answer), 160))}`);
+			return new Text(lines.join("\n"), 0, 0);
+		}
+		const container = new Container();
+		const border = new DynamicBorder((line: string) => theme.fg("accent", line));
+		container.addChild(border);
+		container.addChild(new Text(title, 1, 0));
+		const meta: string[] = [
+			`Kind: ${kindLabel(record.kind)}`,
+			`Outcome: ${record.outcome}`,
+			`Model: ${record.provider && record.modelId ? `${record.provider}/${record.modelId}` : record.model ?? "unknown"}`,
+			`Duration: ${formatDuration(record.durationMs)}`,
+			`Question: ${record.questionChars} chars`,
+			`Answer: ${record.answerChars} chars`,
+			`Injected: ${record.injected ? "yes" : "no"}`,
+			`Call: ${record.id}`,
+			`Time: ${record.timestamp}`,
+		];
+		if (record.usage) {
+			const usageParts: string[] = [];
+			if (record.usage.inputTokens !== undefined) usageParts.push(`in ${formatTokens(record.usage.inputTokens)}`);
+			if (record.usage.outputTokens !== undefined) usageParts.push(`out ${formatTokens(record.usage.outputTokens)}`);
+			if (record.usage.totalTokens !== undefined) usageParts.push(`total ${formatTokens(record.usage.totalTokens)}`);
+			if (record.usage.costUsd !== undefined) usageParts.push(`$${record.usage.costUsd.toFixed(4)}`);
+			if (usageParts.length > 0) meta.push(`Usage: ${usageParts.join(" / ")}`);
+		}
+		container.addChild(new Text(theme.fg("dim", meta.join(" · ")), 1, 0));
+		if (record.question) {
+			container.addChild(new Text(theme.fg("dim", "Q:"), 1, 0));
+			container.addChild(new Text(theme.fg("muted", record.question), 1, 0));
+		}
+		if (record.error) container.addChild(new Text(theme.fg("error", `Error: ${record.error}`), 1, 0));
+		if (record.answer) {
+			container.addChild(new Text(theme.fg("dim", "A:"), 1, 0));
+			container.addChild(new Markdown(record.answer, 1, 1, getMarkdownTheme()));
+		}
+		container.addChild(border);
+		return container;
+	});
+
+	pi.registerCommand("advisor-log", {
+		description: "Show recent advisor call records (default 10, max 50)",
+		handler: async (args, ctx) => {
+			if (!isMainAgentContext(ctx) || ctx.mode !== "tui") {
+				if (ctx.hasUI) ctx.ui.notify("/advisor-log is available only in the main interactive session", "error");
+				return;
+			}
+			const count = clampInt(args.trim(), 1, 50, 10);
+			const records: AdvisorCallRecord[] = [];
+			for (const entry of ctx.sessionManager.getBranch()) {
+				const custom = entry as { type?: string; customType?: string; data?: unknown };
+				if (custom.type !== "custom" || custom.customType !== "advisor-call" || !custom.data || typeof custom.data !== "object") continue;
+				records.push(custom.data as AdvisorCallRecord);
+			}
+			const recent = records.slice(-count);
+			if (recent.length === 0) {
+				ctx.ui.notify("No advisor calls recorded in this session yet.", "info");
+				return;
+			}
+			await ctx.ui.custom<void>((tui, theme, _kb, done) => {
+				let scroll = 0;
+				let cachedWidth: number | undefined;
+				let cachedLines: string[] | undefined;
+				let contentCount = 0;
+				const resetCache = (): void => {
+					cachedWidth = undefined;
+					cachedLines = undefined;
+				};
+				const refresh = (): void => {
+					resetCache();
+					tui.requestRender();
+				};
+				const visibleRows = (): number => {
+					const rows = typeof tui.terminal?.rows === "number" && tui.terminal.rows > 0 ? tui.terminal.rows : 32;
+					return Math.max(4, Math.min(18, Math.floor(rows * 0.7) - 4));
+				};
+				const contentForWidth = (width: number): string[] => {
+					const lines: string[] = [];
+					for (const record of recent) {
+						const glyph = outcomeGlyph(record.outcome);
+						const color = outcomeColor(record.outcome);
+						lines.push(` ${theme.fg("accent", theme.bold(`${glyph} ${record.label}`))} ${theme.fg("dim", record.id)} ${theme.fg(color, formatCallSummary(record))}`);
+						if (record.question) lines.push(`   ${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(oneLine(record.question), 160))}`);
+						if (record.error) lines.push(`   ${theme.fg("error", `Error: ${truncate(oneLine(record.error), 180)}`)}`);
+						else if (record.answer) lines.push(`   ${theme.fg("dim", "A: ")}${theme.fg("muted", truncate(oneLine(record.answer), 180))}`);
+						lines.push("");
+					}
+					return lines.map((line) => truncateToWidth(line, width, "…"));
+				};
+				function render(width: number): string[] {
+					const renderWidth = Math.max(1, width);
+					if (cachedLines && cachedWidth === renderWidth) return cachedLines;
+					const content = contentForWidth(renderWidth);
+					contentCount = content.length;
+					const visible = visibleRows();
+					const maxScroll = Math.max(0, contentCount - visible);
+					if (scroll > maxScroll) scroll = maxScroll;
+					const rule = theme.fg("borderMuted", "─".repeat(renderWidth));
+					const lines: string[] = [rule, truncateToWidth(` ${theme.fg("accent", theme.bold(`◆ Advisor Call Log (${recent.length})`))}`, renderWidth, "…")];
+					lines.push(truncateToWidth(theme.fg("dim", " Newest at the bottom · all calls including hidden tool/ok records"), renderWidth, "…"));
+					lines.push("");
+					if (scroll > 0) lines.push(truncateToWidth(theme.fg("dim", ` ↑ ${scroll} more`), renderWidth, "…"));
+					for (let index = scroll; index < Math.min(contentCount, scroll + visible); index++) lines.push(content[index]!);
+					if (scroll + visible < contentCount) lines.push(truncateToWidth(theme.fg("dim", ` ↓ ${contentCount - scroll - visible} more`), renderWidth, "…"));
+					lines.push("");
+					lines.push(truncateToWidth(theme.fg("dim", " ↑↓/jk scroll · PgUp/PgDn page · Esc close"), renderWidth, "…"));
+					lines.push(rule);
+					cachedWidth = renderWidth;
+					cachedLines = lines;
+					return cachedLines;
+				}
+				function handleInput(data: string): void {
+					const page = 10;
+					if (matchesKey(data, Key.escape) || data === "q") {
+						done(undefined);
+						return;
+					}
+					if (matchesKey(data, Key.up) || data === "k") {
+						scroll = Math.max(0, scroll - 1);
+						refresh();
+						return;
+					}
+					if (matchesKey(data, Key.down) || data === "j") {
+						scroll = Math.min(Math.max(0, contentCount - visibleRows()), scroll + 1);
+						refresh();
+						return;
+					}
+					if (matchesKey(data, Key.pageUp)) {
+						scroll = Math.max(0, scroll - page);
+						refresh();
+						return;
+					}
+					if (matchesKey(data, Key.pageDown)) {
+						scroll = Math.min(Math.max(0, contentCount - visibleRows()), scroll + page);
+						refresh();
+					}
+				}
+				return { render, invalidate: resetCache, handleInput };
+			}, { overlay: true, overlayOptions: { width: "85%", maxHeight: "80%", anchor: "center", margin: 1 } });
+		},
 	});
 }
