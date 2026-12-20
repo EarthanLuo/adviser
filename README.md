@@ -7,6 +7,8 @@ Independent advisor model extension for Pi. See [PHILOSOPHY.md](PHILOSOPHY.md) f
 - `ask_advisor` tool for a focused second opinion with optional transcript and extra context
 - `/advisor [--provider <id>] <question>` manual command
 - `/advisor-config` interactive selector for model and thinking level
+- `/advisor-log [count]` scrollable audit trail of recent advisor calls
+- every advisor call persists an `advisor-call` record with outcome, question/answer size, duration and usage
 - automatic triggers: repeated tool errors, optional final-answer review, optional periodic progress review
 - bounded per-run automatic call budget and deterministic per-run state
 - cached config read from `~/.pi/agent/advisor.json`
@@ -40,6 +42,7 @@ Independent advisor model extension for Pi. See [PHILOSOPHY.md](PHILOSOPHY.md) f
 |---|---|
 | `index.ts` | extension registration, tool, commands, renderers |
 | `src/config.ts` | config load/save/clamp and cached store |
+| `src/calls.ts` | advisor call wrapper, outcome classification, usage summary, call records and receipt formatting |
 | `src/transcript.ts` | bounded transcript builder and text helpers |
 | `src/prompts.ts` | advisor system/user prompt builders |
 | `src/model.ts` | model resolution and streaming call |

@@ -48,6 +48,16 @@ export function resolveAdvisorModel(ctx: AdvisorContextLike, cfg: AdvisorConfig,
 	return model;
 }
 
+export class AdvisorCallError extends Error {
+	readonly outcome: "error" | "aborted" | "empty";
+
+	constructor(outcome: "error" | "aborted" | "empty", message: string) {
+		super(message);
+		this.name = "AdvisorCallError";
+		this.outcome = outcome;
+	}
+}
+
 export interface CallAdvisorOptions {
 	question: string;
 	transcript: string;
@@ -55,6 +65,7 @@ export interface CallAdvisorOptions {
 	kind: AdvisorKind;
 	signal?: AbortSignal;
 	provider?: string;
+	suppressOk?: boolean;
 }
 
 export function advisorSystemPrompt(cfg: AdvisorConfig): string {
@@ -88,24 +99,26 @@ export async function callAdvisor(
 		{ systemPrompt: advisorSystemPrompt(cfg), messages: [userMessage] },
 		streamOptions,
 	).result();
-	if (response.stopReason === "error") throw new Error(response.errorMessage || "Advisor model returned an error.");
-	if (response.stopReason === "aborted") throw new Error("Advisor call was aborted.");
+	if (response.stopReason === "error") throw new AdvisorCallError("error", response.errorMessage || "Advisor model returned an error.");
+	if (response.stopReason === "aborted") throw new AdvisorCallError("aborted", "Advisor call was aborted.");
 	const text = response.content
 		.filter((part: { type?: string; text?: string }) => part.type === "text")
 		.map((part: { text: string }) => part.text)
 		.join("\n")
 		.trim();
-	if (!text) throw new Error("Advisor returned an empty response.");
+	if (!text) throw new AdvisorCallError("empty", "Advisor returned an empty response.");
+	const provider = response.provider ?? model.provider;
+	const modelId = response.model ?? model.id;
 	try {
 		recordUsage?.({
 			kind: "advisor",
-			provider: response.provider ?? model.provider,
-			model: response.model ?? model.id,
+			provider,
+			model: modelId,
 			usage: response.usage,
 			note: opts.kind,
 		});
 	} catch {
 		// Usage accounting is best-effort.
 	}
-	return { text, modelLabel: `${model.provider}/${model.id}` };
+	return { text, modelLabel: `${model.provider}/${model.id}`, provider, modelId, usage: response.usage };
 }

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { AutoAdvisor } from "../src/auto.ts";
+import { buildCallRecord } from "../src/calls.ts";
 import { AdvisorConfigStore, DEFAULT_CONFIG, loadConfig, saveAdvisorSettings } from "../src/config.ts";
 import { isChildProcess, isMainAgentContext } from "../src/guard.ts";
 import { resolveAdvisorModel } from "../src/model.ts";
@@ -89,7 +90,11 @@ test("model resolution inherits, honors overrides and rejects conflicts", () => 
 
 test("automatic trigger state machine fires once, respects budget and resets", async () => {
 	const calls: any[] = [];
-	const auto = new AutoAdvisor({ callAdvisor: async (_ctx, _cfg, opts) => { calls.push(opts); return { text: "fix the command", modelLabel: "p/m" }; } });
+	const attemptFor = (kind: any, question: string, text: string, outcome: "ok" | "ok-suppressed" = "ok") => ({
+		record: buildCallRecord({ id: "adv-test", kind, question, outcome, answer: text, durationMs: 5, model: "p/m" }),
+		result: { text, modelLabel: "p/m" },
+	});
+	const auto = new AutoAdvisor({ callAdvisor: async (_ctx, _cfg, opts) => { calls.push(opts); return attemptFor(opts.kind, opts.question, "fix the command"); } });
 	const cfg = { ...DEFAULT_CONFIG, auto: { ...DEFAULT_CONFIG.auto, maxCallsPerRun: 2 } };
 	const ctx = { hasUI: false, sessionManager: { getBranch: () => [] } };
 	const event = { toolResults: [{ toolName: "bash", isError: true, content: "boom" }], outcome: "completed", entries: [] };
@@ -104,7 +109,7 @@ test("automatic trigger state machine fires once, respects budget and resets", a
 	assert.equal(await auto.onTurnEnd(event as never, ctx as never, cfg), undefined);
 	assert.equal(calls.length, 1);
 	// OK replies are suppressed.
-	const okAuto = new AutoAdvisor({ callAdvisor: async () => ({ text: "OK", modelLabel: "p/m" }) });
+	const okAuto = new AutoAdvisor({ callAdvisor: async (_ctx, _cfg, opts) => attemptFor(opts.kind, opts.question, "OK", "ok-suppressed") });
 	const okCfg = { ...DEFAULT_CONFIG, auto: { ...DEFAULT_CONFIG.auto, toolErrorThreshold: 1 } };
 	assert.equal(await okAuto.onTurnEnd(event as never, ctx as never, okCfg), undefined);
 	// Clean turn resets the error streak.
