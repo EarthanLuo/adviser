@@ -1,12 +1,12 @@
+import { kindLabel } from "./calls.ts";
 import { buildErrorQuestion, buildFinalReviewQuestion, buildProgressQuestion } from "./prompts.ts";
-import { buildTranscript, contentText, getLastUserRequest, isOkReply, messageHasToolCalls } from "./transcript.ts";
-import type { AdvisorConfig, AdvisorKind, AdvisorMessageDetails, AdvisorResult, TurnEventLike } from "./types.ts";
+import { buildTranscript, contentText, getLastUserRequest, messageHasToolCalls } from "./transcript.ts";
+import type { AdvisorCallAttempt, AdvisorCallRecord, AdvisorConfig, AdvisorKind, AdvisorMessageDetails, AdvisorResult, TurnEventLike } from "./types.ts";
 
 export interface AutoContextLike {
 	hasUI?: boolean;
 	ui?: {
 		notify(message: string, type?: "info" | "warning" | "error"): void;
-		setStatus(key: string, text: string | undefined): void;
 	};
 	signal?: AbortSignal;
 	sessionManager: { getBranch(): any[] };
@@ -16,16 +16,17 @@ export interface AutoAdvisorDeps {
 	callAdvisor: (
 		ctx: any,
 		cfg: AdvisorConfig,
-		opts: { question: string; transcript: string; extraContext?: string; kind: AdvisorKind; signal?: AbortSignal },
-	) => Promise<AdvisorResult>;
+		opts: { question: string; transcript: string; extraContext?: string; kind: AdvisorKind; signal?: AbortSignal; suppressOk?: boolean },
+	) => Promise<AdvisorCallAttempt>;
 }
 
 export function makeAdvisorMessage(
 	kind: AdvisorKind,
 	label: string,
 	advice: string,
-	opts: { modelLabel: string; question?: string; instruction: string },
+	opts: { modelLabel: string; question?: string; instruction: string; record?: AdvisorCallRecord },
 ): any {
+	const record = opts.record;
 	return {
 		type: "custom_message",
 		customType: "advisor",
@@ -37,6 +38,15 @@ export function makeAdvisorMessage(
 			question: opts.question,
 			answer: advice,
 			model: opts.modelLabel,
+			...(record
+				? {
+					callId: record.id,
+					outcome: record.outcome,
+					durationMs: record.durationMs,
+					answerChars: record.answerChars,
+					...(record.usage ? { usage: record.usage } : {}),
+				}
+				: {}),
 		} satisfies AdvisorMessageDetails,
 	};
 }
@@ -98,33 +108,38 @@ export class AutoAdvisor {
 		const canCall = () => this.autoCallsThisRun < auto.maxCallsPerRun;
 		const transcript = () => buildTranscript(ctx.sessionManager.getBranch(), cfg.maxTranscriptChars);
 
-		const runAuto = async (question: string, kind: AdvisorKind, extraContext?: string): Promise<AdvisorResult | undefined> => {
-			if (ctx.hasUI) ctx.ui?.setStatus("advisor", "Advisor reviewing…");
+		const runAuto = async (question: string, kind: AdvisorKind, extraContext?: string): Promise<{ record: AdvisorCallRecord; result: AdvisorResult } | undefined> => {
 			this.autoCallsThisRun++;
 			try {
-				return await this.deps.callAdvisor(ctx, cfg, {
+				const attempt = await this.deps.callAdvisor(ctx, cfg, {
 					question,
 					transcript: transcript(),
 					extraContext,
 					kind,
 					signal: ctx.signal,
+					suppressOk: true,
 				});
+				if (attempt.error !== undefined) {
+					this.notifyAutoError(ctx, attempt.error);
+					return undefined;
+				}
+				if (attempt.result === undefined) return undefined;
+				return { record: attempt.record, result: attempt.result };
 			} catch (error) {
 				this.notifyAutoError(ctx, error);
 				return undefined;
-			} finally {
-				if (ctx.hasUI) ctx.ui?.setStatus("advisor", undefined);
 			}
 		};
 
 		if (auto.toolErrorThreshold > 0 && !this.errorAdviceGiven && this.consecutiveToolErrors >= auto.toolErrorThreshold && canCall()) {
 			this.errorAdviceGiven = true;
-			const result = await runAuto(buildErrorQuestion(failedResults), "auto-error");
-			if (result && !isOkReply(result.text)) {
-				newEntries.push(makeAdvisorMessage("auto-error", "Tool error guidance", result.text, {
-					modelLabel: result.modelLabel,
-					question: "Tool calls are failing repeatedly",
+			const attempt = await runAuto(buildErrorQuestion(failedResults), "auto-error");
+			if (attempt && attempt.record.outcome !== "ok-suppressed") {
+				newEntries.push(makeAdvisorMessage("auto-error", kindLabel("auto-error"), attempt.result.text, {
+					modelLabel: attempt.result.modelLabel,
+					question: attempt.record.question,
 					instruction: "Apply this guidance to fix the failing tool calls and continue the task. Do not repeat the same failing approach.",
+					record: attempt.record,
 				}));
 				if (event.toolResults.length === 0) wantContinue = true;
 			}
@@ -135,12 +150,13 @@ export class AutoAdvisor {
 			const branch = ctx.sessionManager.getBranch();
 			const lastUserRequest = getLastUserRequest(branch);
 			const assistantAnswer = contentText(message.content);
-			const result = await runAuto(buildFinalReviewQuestion(lastUserRequest, assistantAnswer), "auto-final");
-			if (result && !isOkReply(result.text)) {
-				newEntries.push(makeAdvisorMessage("auto-final", "Final answer review", result.text, {
-					modelLabel: result.modelLabel,
-					question: "Review of the final answer",
+			const attempt = await runAuto(buildFinalReviewQuestion(lastUserRequest, assistantAnswer), "auto-final");
+			if (attempt && attempt.record.outcome !== "ok-suppressed") {
+				newEntries.push(makeAdvisorMessage("auto-final", kindLabel("auto-final"), attempt.result.text, {
+					modelLabel: attempt.result.modelLabel,
+					question: attempt.record.question,
 					instruction: "Revise your answer (or continue working if the advisor says work is missing) to address these points, then respond again.",
+					record: attempt.record,
 				}));
 				wantContinue = true;
 			}
@@ -153,12 +169,13 @@ export class AutoAdvisor {
 			newEntries.length === 0 &&
 			canCall()
 		) {
-			const result = await runAuto(buildProgressQuestion(), "auto-progress");
-			if (result && !isOkReply(result.text)) {
-				newEntries.push(makeAdvisorMessage("auto-progress", "Progress review", result.text, {
-					modelLabel: result.modelLabel,
-					question: "Review of progress so far",
+			const attempt = await runAuto(buildProgressQuestion(), "auto-progress");
+			if (attempt && attempt.record.outcome !== "ok-suppressed") {
+				newEntries.push(makeAdvisorMessage("auto-progress", kindLabel("auto-progress"), attempt.result.text, {
+					modelLabel: attempt.result.modelLabel,
+					question: attempt.record.question,
 					instruction: "Take this advice into account and continue the task.",
+					record: attempt.record,
 				}));
 				if (event.toolResults.length === 0) wantContinue = true;
 			}

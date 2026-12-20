@@ -47,8 +47,9 @@ Advisor overhead and advice should be observable by the operator.
 
 - Child/subagent processes (`PI_SUBAGENT_CHILD=1`) do not register the advisor extension.
 - Runtime tool calls, commands, automatic triggers and config UI require the visible main session (`hasUI` in `tui`/`rpc` mode); child or headless contexts are rejected or skipped.
-- Automatic and manual calls surface status in the UI (`Advisor reviewing…`, `Asking advisor…`) and always clear it.
+- Automatic and manual calls surface a status line carrying the call id (`adv-… · asking…` for tool and manual calls, `adv-… · reviewing…` for automatic ones) and always clear it.
 - Every advisor output carries kind, label, question, answer and model in `details`; messages render as a distinct card with the original question when useful.
+- Every advisor call persists an `advisor-call` record with outcome, duration and usage; receipts stay compact and expand to the full record.
 
 ### 6. UI is calm, readable and width-safe
 
