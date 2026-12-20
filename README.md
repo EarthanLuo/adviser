@@ -1,6 +1,6 @@
 # adviser
 
-Independent advisor model extension for Pi. See [PHILOSOPHY.md](PHILOSOPHY.md) for the design principles.
+Independent advisor model extension for Pi. See [PHILOSOPHY.md](PHILOSOPHY.md) for the design principles and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## Features
 
