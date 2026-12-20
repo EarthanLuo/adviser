@@ -189,14 +189,16 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 				usage: details?.usage,
 			});
 			if (details?.error) {
-				const header = `${theme.fg("error", "✗ ")}${theme.fg("accent", "Advisor")}${theme.fg("dim", ` · ${summary}`)}`;
+				const outcome = details.outcome ?? "error";
+				const header = `${theme.fg(outcomeColor(outcome), `${outcomeGlyph(outcome)} `)}${theme.fg("accent", "Advisor")}${theme.fg("dim", ` · ${summary}`)}`;
 				if (!expanded) return new Text(`${header} ${theme.fg("error", truncate(oneLine(details.error), 140))}`, 0, 0);
-				return new Text(`${header}\n${theme.fg("error", `Advisor error: ${details.error}`)}`, 0, 0);
+				const question = details.question ? `\n${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(details.question, 4000))}` : "";
+				return new Text(`${header}${question}\n${theme.fg("error", `Advisor error: ${details.error}`)}`, 0, 0);
 			}
 			const advice = details?.advice ?? (result.content[0]?.type === "text" ? result.content[0].text : "");
 			const header = `${theme.fg("success", "✓ ")}${theme.fg("accent", "Advisor")}${theme.fg("dim", ` · ${summary}`)}`;
 			if (!expanded) return new Text(`${header} ${theme.fg("muted", truncate(oneLine(advice), 140))}`, 0, 0);
-			const question = details?.question ? `\n${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(details.question, 300))}` : "";
+			const question = details?.question ? `\n${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(details.question, 4000))}` : "";
 			return new Text(`${header}${question}\n${advice}`, 0, 0);
 		},
 	});
@@ -275,7 +277,7 @@ export default function advisorExtension(pi: ExtensionAPI): void {
 		container.addChild(border);
 		container.addChild(new Text(`${theme.fg("accent", theme.bold(`◆ ${title}`))}${summary ? theme.fg("dim", `  ${summary}`) : ""}`, 1, 0));
 		if (details?.question) {
-			container.addChild(new Text(`${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(details.question, expanded ? 500 : 160))}`, 1, 0));
+			container.addChild(new Text(`${theme.fg("dim", "Q: ")}${theme.fg("muted", truncate(details.question, expanded ? 4000 : 160))}`, 1, 0));
 		}
 		container.addChild(new Markdown(answer, 1, 1, getMarkdownTheme()));
 		container.addChild(border);
