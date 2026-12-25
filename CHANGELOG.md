@@ -8,6 +8,7 @@ Add user-visible changes under `Unreleased` in each pull request. Move the entri
 
 ### Added
 
+- `FailedToolResult.isError` type field used by automatic trigger handling.
 - `advisor-call` session records with call id, kind, outcome, question and answer (captured up to 4000 characters each), model, duration, and token usage. ([#1](https://github.com/EarthanLuo/adviser/pull/1))
 - `/advisor-log [count]` command that shows a scrollable list of recent advisor calls, including tool calls and suppressed `OK` replies. ([#1](https://github.com/EarthanLuo/adviser/pull/1))
 - Expandable receipts for silent `OK` replies and automatic advisor failures. ([#1](https://github.com/EarthanLuo/adviser/pull/1))

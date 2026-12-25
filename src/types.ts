@@ -112,6 +112,7 @@ export interface AdvisorContextLike {
 export interface FailedToolResult {
 	toolName?: string;
 	content?: unknown;
+	isError?: boolean;
 }
 
 export interface TurnEventLike {
