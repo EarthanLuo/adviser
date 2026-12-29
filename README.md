@@ -1,38 +1,93 @@
 # adviser
 
-A second opinion for Pi. Ask a focused question, let the model call `ask_advisor`, or get help after repeated tool errors. The advisor receives text, not tools. It cannot inspect the workspace or execute a plan.
+**Get a second opinion without leaving [Pi](https://pi.dev/) or copying the conversation into another chat.**
 
-**Before enabling:** the default automatic policy may send a conversation excerpt to a model after three tool failures. Calls may cost money. To use explicit calls only, set `"auto": false` in `advisor.json` before starting Pi. See [Data and limits](#data-and-limits).
+Pi suggests retrying a checkout request after a timeout. Before you let it write the code, you have one question: **could that place the order twice?**
 
-## Install and check
+Open `/advisor` and ask. The advisor uses recent chat messages for context and replies right in Pi. You can use your current model or pick a different one for reviews. The advisor can suggest a test, but it has no tools to edit your files or run commands.
 
-Tested with Pi **1.12.0** and Node.js **22.24.0** on Windows. Pi supplies the runtime packages; no separate install of dependencies is needed. From this checkout, choose one:
+![Pi’s advisor explains how a retry can create a duplicate order and suggests testing a lost response with the same idempotency key.](asserts/advisor-manual.png)
+
+*Both examples use Pi 1.12.0’s dark theme with simulated replies and token counts.*
+
+## Try it in Pi
+
+You only need Pi and a model you can already use there. Tested on Windows with Pi 1.12.0 and Node.js 22.24.0.
+
+> **Before you start:** Advisor calls can cost money and include recent chat text by default. After three tool failures, adviser can also ask automatically. To turn off automatic reviews, create `~/.pi/agent/advisor.json` with `{ "auto": false }` or update the `auto` field in your existing file before starting Pi. You and Pi can still ask directly.
+
+Try it for one session:
 
 ```sh
-pi -e .        # try once
-pi install .   # register this local checkout persistently
+pi -e git:github.com/EarthanLuo/adviser
 ```
 
-If the checkout is already registered, run `/reload` instead of installing it again. Enter `/advisor`, open **Settings**, press Esc twice, and verify that you are back in the editor. No provider call or settings write is needed for this check. For an offline test of actual calls and reload, see [Development](DEVELOPMENT.md).
+Or install it for future sessions:
 
-## One command: `/advisor`
+```sh
+pi install git:github.com/EarthanLuo/adviser
+```
 
-| Action | What happens |
-|---|---|
-| **Ask** | Use the default model or choose another provider for this call. Enter a question to send it with the conversation excerpt. The reply appears in the conversation without starting another turn. |
-| **Settings → Model** | Select a provider/model pair or inherit the session model. This never switches the main agent's model. |
-| **Settings → Thinking** | Choose a reasoning level or inherit the session level. The provider determines supported levels. |
-| **Call history** | Read metadata on the current branch, newest first. Scroll with ↑/↓, j/k or PgUp/PgDn. No model, configuration refresh or replay. |
+If Pi is already open, run `/reload`. Then try the example above:
 
-Use ↑/↓ and Enter to choose. Esc goes back one level; at the root it exits. Selecting a new value in a settings picker saves that field group immediately. Leaving the menu does not undo a completed save. Concurrent changes to other fields are preserved. If another window changed the same group, reopen the picker and choose again.
+1. Type `/advisor` in Pi and select **Ask → Default**.
+2. Enter **Can we safely retry checkout after a timeout?**
+3. Read the reply in your conversation. Pi waits for your next instruction, so you can decide whether to act on it.
 
-**Upgrading from 0.1.x:** `/advisor-config` and `/advisor-log` are retired. Use **Settings** and **Call history**. `/advisor` always opens the menu; arguments such as `--config`, `--provider`, a question or a count do not execute actions or prefill a draft. The `ask_advisor` tool still accepts `question`, `includeConversation`, `context` and `provider`. See the [changelog](CHANGELOG.md) for the record changes.
+Just looking around? Opening the menu makes no model call. Press **Esc** to go back one level or exit.
 
-The visible main TUI supports every action. A visible RPC client can use **Ask**, the tool and automatic reviews. Print/JSON and child sessions cannot run advice. The extension needs neither `todos` nor an inspector.
+## Let Pi ask while it works
 
-## Configuration
+The first test covers a lost response. Is that enough? In the same conversation, give Pi this prompt:
 
-The optional `advisor.json` lives in Pi's **agent directory** (normally `~/.pi/agent/`, also selected by `--agent-dir` or `PI_CODING_AGENT_DIR`). Missing file or fields use these defaults:
+> Use `ask_advisor` to find one case our retry test still misses.
+
+![Pi calls ask_advisor, gets a suggestion to send two requests concurrently, and plans a second test.](asserts/advisor-tool.png)
+
+The advisor spots a different risk: two requests could arrive *at the same time*. With `ask_advisor`, Pi gets the reply directly and can act on it without waiting for you to relay the advice.
+
+Two more prompts to try:
+
+- **Debug a flaky test:** “Before increasing the timeout again, use `ask_advisor` to suggest one experiment that would distinguish a slow server from a race.”
+- **Review a migration:** “Ask the advisor what could break if the old and new app versions share this database for an hour. Show me how we'd check.”
+
+## Choose who reviews your work
+
+By default, adviser makes a separate call to your current Pi model. No second account is required.
+
+- **For one question:** `/advisor` → **Ask → Choose provider for this call**.
+- **For future reviews:** `/advisor` → **Settings → Model**. Choose a model from Pi's list without changing your coding model. **Thinking** sets the advisor's reasoning level separately.
+- **To see what ran:** `/advisor` → **Call history** shows the model, outcome, duration and available usage for calls on this branch. Looking at history never repeats a call. Press **Ctrl+O** in the conversation to expand a tool result or receipt.
+
+## Get help when Pi gets stuck
+
+By default, adviser steps in after **three failed tool results** across consecutive failing turns. A clean turn resets the count. The default limit is **one automatic review per user request**. If the advisor answers `OK`, you'll see `ok-suppressed` in history instead of another message in the chat.
+
+Prefer a review of the final answer instead? Set these fields in `~/.pi/agent/advisor.json`:
+
+```json
+{
+  "auto": {
+    "toolErrorThreshold": 0,
+    "reviewFinalAnswer": true
+  }
+}
+```
+
+If the reviewer spots a problem, Pi gets another turn to address it. To disable all automatic reviews, use `{ "auto": false }` instead. Keep any other settings already in the file.
+
+## What gets shared?
+
+The selected provider receives the question, any extra context and, by default, up to 60,000 characters of recent conversation. The excerpt includes tool names and success or failure, **not** raw tool arguments, output, attachments, summaries or hidden reasoning. Chat text can still contain secrets. Keep sensitive details out of questions and context.
+
+For a self-contained question, ask Pi to use `ask_advisor` with `includeConversation: false`. This skips the excerpt for that call. Pi still stores submitted tool calls and replies according to your session settings. Provider retention policies also apply.
+
+<details>
+<summary>Settings, limits and troubleshooting</summary>
+
+Settings are shared across projects in Pi's agent directory (`~/.pi/agent/` unless changed with `--agent-dir` or `PI_CODING_AGENT_DIR`). Menu selections save immediately. If another window changed the same setting, reopen the picker. Invalid configuration blocks calls and saves until you fix the file.
+
+These are the defaults for `advisor.json`:
 
 ```json
 {
@@ -51,20 +106,15 @@ The optional `advisor.json` lives in Pi's **agent directory** (normally `~/.pi/a
 }
 ```
 
-- Empty model and provider inherit the session. Set a bare model ID under a provider or use `provider/model-id`. For an ID containing `/`, use the full form, e.g. `local/team/model`. Conflicting providers are invalid. A provider alone uses the session model if it belongs to that provider, otherwise an available physical model there.
-- A per-call `provider` is a routing instruction, not a persistent setting. The tool can request it too. Pi must have configured access. Resolution stays within that provider: try the configured ID, then the session ID, then an available physical model. An explicitly selected or inherited Pi **virtual model** delegates routing to Pi and may send data to a different provider. Choose a physical model if the destination matters.
-- `thinking`: empty, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Edit automatic policy, excerpt size and optional extra system instructions in the file. Invalid JSON or invalid known fields block calls and saves; repair the file rather than relying on a fallback.
-- Automatic thresholds count failed tool results across consecutive failing turns (0–50). A clean turn resets the streak. Periodic review is every 1–1,000 enabled turns. Zero disables that trigger. Final review is opt-in and runs at most once per user run. The automatic budget is 0–20 attempts, including errors and suppressed replies. Manual and tool calls do not spend it.
-- An automatic `OK` produces a receipt but no advice message. A useful final review requests a continuation. Provider failures never trigger a second review in the same turn.
+- **Model:** Use `provider/model-id` or a bare ID with `provider`. For IDs containing `/`, use the full form. A one-off provider choice can also come from the tool. Pi virtual models can route to another provider; choose a physical model if the destination matters.
+- **Thinking:** Leave empty to inherit, or choose `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, subject to model support.
+- **Automatic reviews:** `toolErrorThreshold` (0–50) and `everyNTurns` (0–1,000) control error and periodic reviews. Zero disables that trigger. `maxCallsPerRun` (0–20) counts automatic attempts, including failures and silent `OK` replies. It doesn't cap manual questions or tool calls.
+- **Size and time:** The excerpt limit is 2,000–500,000 characters. Questions and replies allow 12,000 characters each; extra context and appended instructions allow 20,000 each. Only one call runs at a time. After 90 seconds adviser stops waiting and doesn't retry. A provider may still finish or charge for the request.
+- **Missing menu items?** Use the main interactive Pi terminal. Visible RPC clients can ask but don't have Settings or Call history. Print, JSON and child sessions can't run advice.
+- **Upgrading from 0.1.x?** `/advisor` replaces `/advisor-config`, `/advisor-log` and argument shortcuts. See the [changelog](CHANGELOG.md).
 
-## Data and limits
+</details>
 
-Pi resolves credentials. The advisor receives the advisor system prompt, up to 20,000 characters of appended instructions, a focused question (up to 12,000 characters), and optional tool-supplied `context` (up to 20,000). The conversation excerpt uses Pi's current edited, compacted projection. It includes recent user/assistant text and tool names/statuses, not raw tool arguments, tool output, summaries, hidden reasoning, extension notes or attachments. `maxTranscriptChars` is clamped to 2,000–500,000. The tool can opt out with `includeConversation: false`. Final review also includes bounded portions of the latest visible request and answer.
+## Contributing
 
-**This is not secret detection.** The question, supplied context and ordinary chat text can themselves contain sensitive information. Do not include secrets. Provider retention depends on your provider. Pi stores original tool arguments, results and submitted advice messages according to its normal session settings. New receipts and `details` contain metadata, not copies of those texts or raw provider diagnostics. Existing session files are **not** scrubbed.
-
-One request at a time, a 90-second foreground deadline, no extension retries, at most 8,192 requested output tokens or the model limit, and a 12,000-character reply limit. An empty, aborted, partial or oversized answer is not advice. A timeout cannot prove the provider stopped or that there was no charge. If a provider ignores cancellation, another request is blocked until the transport settles.
-
-Expand a tool row or receipt with Pi's expand shortcut (normally Ctrl+O). History distinguishes the advisor outcome from evidence of a Pi result: **recorded**, **not expected** (e.g. a silent automatic `OK`), or **unknown**. Missing evidence is never filled by calling the model again.
-
-[Design principles](PHILOSOPHY.md) · [Development and verification](DEVELOPMENT.md) · [Changelog](CHANGELOG.md)
+Have an idea or found a bug? [Open an issue](https://github.com/EarthanLuo/adviser/issues). To run adviser locally, test a change or send a pull request, start with the [developer guide](DEVELOPMENT.md).
