@@ -1,36 +1,8 @@
-export type AdvisorKind = "manual" | "tool" | "auto-final" | "auto-error" | "auto-progress";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+export type AutoKind = "auto-final" | "auto-error" | "auto-progress";
+export type AdvisorKind = "manual" | "tool" | AutoKind;
 export type AdvisorOutcome = "ok" | "ok-suppressed" | "error" | "aborted" | "empty";
-
-export interface AdvisorUsageSummary {
-	inputTokens?: number;
-	outputTokens?: number;
-	totalTokens?: number;
-	costUsd?: number;
-}
-
-export interface AdvisorCallRecord {
-	id: string;
-	timestamp: string;
-	kind: AdvisorKind;
-	label: string;
-	outcome: AdvisorOutcome;
-	question: string;
-	questionChars: number;
-	answer: string;
-	answerChars: number;
-	model?: string;
-	provider?: string;
-	modelId?: string;
-	durationMs: number;
-	usage?: AdvisorUsageSummary;
-	error?: string;
-	injected: boolean;
-}
-
-export type AdvisorCallAttempt =
-	| { record: AdvisorCallRecord; result: AdvisorResult; error?: undefined }
-	| { record: AdvisorCallRecord; result?: undefined; error: Error };
 
 export interface AdvisorConfig {
 	provider: string;
@@ -47,81 +19,63 @@ export interface AdvisorConfig {
 	};
 }
 
-export interface LoadedConfig {
-	config: AdvisorConfig;
-	error?: string;
+export type LoadedConfig = { config: AdvisorConfig; error?: undefined } | { config?: undefined; error: string };
+
+export interface AutoState {
+	turns: number;
+	calls: number;
+	errors: number;
+	errorReviewed: boolean;
+	finalReviewed: boolean;
 }
+
+/** Sufficient to reproduce the policy decision, never the model response. */
+export interface AutoEvidence {
+	before: AutoState;
+	turn: { failures: number; final: boolean; advisorUsed: boolean };
+	policy: AdvisorConfig["auto"];
+}
+
+export const FAILURE_REASONS = ["rejected", "model", "authentication", "provider", "limit", "timeout"] as const;
+export type FailureReason = typeof FAILURE_REASONS[number];
+
+export interface AdvisorUsageSummary {
+	inputTokens?: number;
+	outputTokens?: number;
+	totalTokens?: number;
+	costUsd?: number;
+}
+
+/** Durable evidence. Text belongs in the original Pi message, not in this receipt. */
+export interface AdvisorCallRecord {
+	id: string;
+	toolCallId?: string;
+	timestamp: string;
+	kind: AdvisorKind;
+	outcome: AdvisorOutcome;
+	reason?: FailureReason;
+	questionChars: number;
+	answerChars: number;
+	model?: string;
+	durationMs: number;
+	usage?: AdvisorUsageSummary;
+	auto?: AutoEvidence;
+}
+
+export type AdvisorDetails = Omit<AdvisorCallRecord, "id" | "auto"> & { callId: string };
+export type AdvisorToolDetails = AdvisorDetails | { outcome: "error"; reason: "rejected" };
+
+export type AdvisorCallAttempt =
+	| { record: AdvisorCallRecord; result: AdvisorResult; error?: undefined }
+	| { record: AdvisorCallRecord; result?: undefined; error: Error };
 
 export interface AdvisorResult {
 	text: string;
 	modelLabel: string;
-	provider?: string;
-	modelId?: string;
+	provider: string;
+	modelId: string;
 	usage?: unknown;
 }
 
-export interface AdvisorMessageDetails {
-	kind: AdvisorKind;
-	label?: string;
-	callId?: string;
-	outcome?: AdvisorOutcome;
-	question?: string;
-	answer?: string;
-	model?: string;
-	durationMs?: number;
-	answerChars?: number;
-	usage?: AdvisorUsageSummary;
-}
-
-export interface AdvisorToolDetails {
-	question: string;
-	advice?: string;
-	model?: string;
-	callId?: string;
-	outcome?: AdvisorOutcome;
-	durationMs?: number;
-	answerChars?: number;
-	usage?: AdvisorUsageSummary;
-	error?: string;
-}
-
-export interface AdvisorSelection {
-	provider: string;
-	model: string;
-	thinking: string;
-}
-
-export interface ModelLike {
-	provider: string;
-	id: string;
-	name?: string;
-	reasoning?: boolean;
-	contextWindow?: number;
-}
-
-export interface AdvisorContextLike {
-	model?: ModelLike;
-	thinkingLevel?: string;
-	modelRegistry: {
-		find(provider: string, modelId: string): ModelLike | undefined;
-		getAvailable(): ModelLike[];
-		hasConfiguredAuth(model: ModelLike): boolean;
-	};
-}
-
-export interface FailedToolResult {
-	toolName?: string;
-	content?: unknown;
-	isError?: boolean;
-}
-
-export interface TurnEventLike {
-	toolResults: FailedToolResult[];
-	outcome?: string;
-	message?: {
-		role?: string;
-		content?: unknown;
-		stopReason?: string;
-	};
-	entries: unknown[];
-}
+export type AdvisorContextLike = Pick<ExtensionContext, "model" | "modelRegistry" | "thinkingLevel">;
+export type FailedToolResult = { toolName?: string; isError?: boolean };

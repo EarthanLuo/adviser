@@ -1,60 +1,43 @@
-# Design Philosophy
+# Design philosophy
 
-> **An independent second opinion that stays quiet until it matters: bounded context in, concrete advice out, and the main agent stays in control.**
+> An advisor offers a second opinion. It never takes over the task, silently retries a question, or needs an inspector to work.
 
-## Core principles
+## 1. Keep the capability small
 
-### 1. Advice is exceptional, not routine
+The valuable operation is one bounded, tool-free consultation. The operator or main agent decides how to act on the answer. No worker, tool delegation, second transcript, background service, generic debugger or companion extension is required.
 
-The advisor exists for decisions the active agent should not guess: repeated tool failures, risky plans, architecture trade-offs and an optional final-answer review.
+## 2. One owner per lifetime
 
-- Conservative defaults: repeated errors are the main automatic trigger; final review and periodic review are opt-in.
-- `ask_advisor` is for genuine uncertainty, not every turn.
-- A reply of exactly `OK` means "nothing useful to add" and injects no noise into the conversation.
-- Automatic calls are capped per user run; advisor failures warn and never block the main agent.
+- The operator owns `advisor.json` in Pi's agent directory. Model selection is a pair, thinking is independent. A picker snapshot is a precondition, never a replacement document.
+- Pi owns history. Read only the current branch for receipts; use the model-visible projection for new excerpts. A tree change, resume or reload must not repeat advice or restore settings from messages.
+- Drafts live in a dialog. Automatic counters and seen turn IDs live in one run. A request belongs to one runtime and branch. None of these is reconstructed from the log.
 
-### 2. Bounded context, no hidden capabilities
+## 3. One operation, different delivery
 
-The advisor is a focused read-only reviewer, not a second agent with tools.
+Manual, tool and automatic requests share validation, transcript construction, cancellation, provider resolution, accounting, result classification and the receipt builder. Only delivery differs: a non-triggering message, a tool result, or a turn-boundary proposal. A pure policy decides whether to spend an automatic attempt **before** doing I/O.
 
-- Send only a bounded transcript excerpt (`maxTranscriptChars`) plus the focused question and optional extra context.
-- Never expose file/command/edit tools to the advisor.
-- Keep the system prompt short and direct: clear recommendation first, concrete risks, no padding.
-- Every prompt shape (`tool`, `manual`, `auto-error`, `auto-final`, `auto-progress`) is built by one pure helper.
+## 4. Check authority where it matters
 
-### 3. One explicit configuration source
+Skip registration in child processes. Check the live session at the command, tool and hook boundaries. TUI-only controls do not run in RPC. Pi's registry owns authentication and virtual routing; an unavailable provider is not permission to call another one. A per-call override is explicit and must not turn into an implicit router. Never send credentials, tool payloads or private reasoning as transcript metadata. Explicit questions and conversational text are not intrinsically safe: document what leaves Pi.
 
-All persistent settings live in `~/.pi/agent/advisor.json`; model, thinking, context limit and automatic policy are explicit and validated.
+## 5. Menu first
 
-- Missing or malformed config falls back to safe defaults with a warning, never a crash.
-- Values are clamped to bounded ranges; provider/model conflicts fail with an actionable error.
-- Config is cached and invalidated on save or file change instead of reading and parsing every turn.
-- The interactive picker writes the same file the runtime reads; there is no second state store.
+Only `/advisor` is a human command. Command text is not an execution path. Browsing, returning with Esc and cancelling drafts make no calls and commit no changes. Each settings selection commits one field group. The model tool does not drive the menu.
 
-### 4. Deterministic automatic policy
+## 6. Inspection is not execution
 
-Automatic advice is a small state machine reset per user run.
+An `advisor-call` entry says what the advisor returned, not that Pi delivered it. Match it to Pi's tool result or custom message by ID, not proximity. Treat missing evidence as unknown. Use bounded, allowlisted metadata; keep original text in its original Pi surface. Never copy old free text or error bodies into the history view.
 
-- Track turns, failed tool results, calls used, and which automatic checks already ran.
-- Trigger only when the configured threshold is reached and the per-run call budget allows it.
-- Reset counters on clean turns and new user runs; never fire twice for the same condition.
-- Final-answer review and periodic review never both fire for the same turn.
-- Advisor errors are caught, reported once at most, and leave the main flow intact.
+`decideAuto` can reproduce a **policy choice** from a copy of the recorded inputs. It does not reproduce a model answer, network call, permission check, token charge or message delivery. Inspection must never call a live handler to recover missing data.
 
-### 5. Visible main session only
+## 7. One result for the human and the model
 
-Advisor overhead and advice should be observable by the operator.
+An empty, partial, cancelled or failed response cannot masquerade as success. Failed tools return `isError: true`. An automatic `OK` is a successful review with no message, not a reason to try again. Summaries, expanded rows and history use the same metadata. Sanitize terminal text and keep every history row reachable on a narrow screen.
 
-- Child/subagent processes (`PI_SUBAGENT_CHILD=1`) do not register the advisor extension.
-- Runtime tool calls, commands, automatic triggers and config UI require the visible main session (`hasUI` in `tui`/`rpc` mode); child or headless contexts are rejected or skipped.
-- Automatic and manual calls surface a status line carrying the call id (`adv-… · asking…` for tool and manual calls, `adv-… · reviewing…` for automatic ones) and always clear it.
-- Every advisor output carries kind, label, question, answer and model in `details`; messages render as a distinct card with the original question when useful.
-- Every advisor call persists an `advisor-call` record with outcome, duration and usage; receipts stay compact and expand to the full record.
+## 8. Bound cost and own cancellation
 
-### 6. UI is calm, readable and width-safe
+Only completed, eligible turns may trigger review. Error guidance wins over periodic review; a final turn never also gets progress review. One turn gets at most one attempt, even on failure. Never review an `ask_advisor` tool turn recursively. Reserve budget before awaiting the provider. Abort on tree navigation or shutdown, clear UI, discard late side effects and do not overlap a still-running transport. Timeout bounds waiting, not remote execution.
 
-- Configuration picker: clear Model / Thinking sections, current selection marker, scrolling window, compact descriptions and key hints.
-- Advisor cards: accent border, compact title with kind and model, muted question, readable Markdown answer.
-- Tool rows: concise call line and token-efficient result preview; expand for full advice.
-- Cache rendered lines by state and width; truncate or wrap every line safely.
-- No timers, daemons, background workers or external storage beyond the single JSON config file.
+## 9. Prove the contract at the boundary
+
+Exercise the registered extension, not just helpers. Pair successes with cancellation, conflicting saves, incomplete evidence, provider failures and child sessions. Verify the actual Pi CLI with synthetic input and no real credentials. Keep [user behavior](README.md), [developer invariants](DEVELOPMENT.md) and [compatibility notes](CHANGELOG.md) together with the source.

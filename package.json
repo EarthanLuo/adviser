@@ -1,6 +1,6 @@
 {
   "name": "adviser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Independent advisor model extension for Pi",
   "type": "module",
@@ -9,10 +9,14 @@
   },
   "files": [
     "index.ts",
-    "src/**/*.ts"
+    "src/**/*.ts",
+    "CHANGELOG.md",
+    "PHILOSOPHY.md",
+    "DEVELOPMENT.md"
   ],
   "scripts": {
-    "test": "node --experimental-strip-types --test test/*.test.ts"
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test:pi": "node test/pi-smoke.mjs"
   },
   "pi": {
     "extensions": [

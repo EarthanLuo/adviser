@@ -1,219 +1,123 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AutoAdvisor } from "../src/auto.ts";
+import { AutoAdvisor, decideAuto, newRun } from "../src/auto.ts";
 import {
-	MAX_CAPTURE_CHARS,
-	buildCallRecord,
-	buildToolErrorDetails,
-	buildToolSuccessDetails,
-	classifyOutcome,
-	createCallId,
-	executeAdvisorCall,
-	formatCallSummary,
-	formatDuration,
-	formatTokens,
-	kindLabel,
-	shouldRenderEntry,
-	summarizeUsage,
+	buildCallRecord, classifyOutcome, createCallId, detailsFor, executeAdvisorCall,
+	formatCallSummary, formatDuration, formatTokens, kindLabel, shouldRenderEntry, summarizeUsage,
 } from "../src/calls.ts";
 import { DEFAULT_CONFIG } from "../src/config.ts";
+import { readHistory } from "../src/history.ts";
 import { AdvisorCallError, callAdvisor } from "../src/model.ts";
-import type { AdvisorCallRecord } from "../src/types.ts";
+import type { AdvisorCallRecord, AdvisorKind, AutoEvidence } from "../src/types.ts";
 
-test("classifyOutcome covers model, abort and OK suppression outcomes", () => {
+const ctx = { hasUI: false } as never;
+const tool = { kind: "tool", question: "private question", transcript: "private transcript", toolCallId: "pi-1" } as const;
+const usage = { input: 1240, output: 412, totalTokens: 1652, cost: { total: 0.0123 } };
+const answer = { text: "private answer", provider: "p", modelId: "m", modelLabel: "p/m", usage };
+const timestamp = "2025-01-01T00:00:00.000Z";
+const cfg = { ...DEFAULT_CONFIG, auto: { ...DEFAULT_CONFIG.auto, toolErrorThreshold: 1, everyNTurns: 1, maxCallsPerRun: 2 } };
+
+function failedTurn(messageEntryId = "turn-1") {
+	return {
+		messageEntryId, message: { role: "assistant", stopReason: "toolUse", content: [] }, context: { contextMessages: [] },
+		toolResults: [{ toolName: "bash", isError: true, content: "private diagnostic" }], outcome: "completed", entries: [],
+	} as never;
+}
+
+test("classifyOutcome covers model, abort, empty and OK suppression outcomes", () => {
 	assert.equal(classifyOutcome({ text: "advice" }), "ok");
 	assert.equal(classifyOutcome({ text: "OK", suppressOk: true }), "ok-suppressed");
 	assert.equal(classifyOutcome({ text: "OK", suppressOk: false }), "ok");
-	assert.equal(classifyOutcome({ text: "OK." , suppressOk: true }), "ok-suppressed");
-	assert.equal(classifyOutcome({ text: "OK", suppressOk: true, error: new AdvisorCallError("error", "boom") }), "error");
-	assert.equal(classifyOutcome({ error: new AdvisorCallError("aborted", "stopped") }), "aborted");
-	assert.equal(classifyOutcome({ error: new AdvisorCallError("empty", "blank") }), "empty");
-	assert.equal(classifyOutcome({ error: Object.assign(new Error("stop"), { name: "AbortError" }) }), "aborted");
-	assert.equal(classifyOutcome({ error: new Error("generic"), signalAborted: true }), "aborted");
-	assert.equal(classifyOutcome({ error: new Error("generic") }), "error");
+	assert.equal(classifyOutcome({ text: "OK.", suppressOk: true }), "ok-suppressed");
+	assert.equal(classifyOutcome({ text: "   " }), "empty");
+	assert.equal(classifyOutcome({}), "empty");
+	for (const outcome of ["error", "aborted", "empty"] as const) {
+		assert.equal(classifyOutcome({ error: new AdvisorCallError(outcome, "failed"), text: "OK", suppressOk: true }), outcome);
+	}
+	assert.equal(classifyOutcome({ error: Object.assign(new Error(), { name: "AbortError" }) }), "aborted");
+	assert.equal(classifyOutcome({ error: new Error(), signalAborted: true }), "aborted");
+	assert.equal(classifyOutcome({ error: new Error() }), "error");
 	assert.equal(classifyOutcome({ error: "plain" }), "error");
 });
 
-test("usage summary, call ids and record capture stay bounded", () => {
+test("usage, ids and record capture stay bounded without persisting free text", () => {
 	assert.equal(summarizeUsage(undefined), undefined);
 	assert.equal(summarizeUsage({}), undefined);
-	assert.equal(summarizeUsage({ input: "x", output: null, cost: {} }), undefined);
-	assert.deepEqual(summarizeUsage({ input: 1, output: 2, totalTokens: 3, cost: { total: 0.5 } }), {
-		inputTokens: 1,
-		outputTokens: 2,
-		totalTokens: 3,
-		costUsd: 0.5,
-	});
+	assert.equal(summarizeUsage({ input: "x", output: null, cost: {}, totalTokens: -1 }), undefined);
+	assert.deepEqual(summarizeUsage(usage), { inputTokens: 1240, outputTokens: 412, totalTokens: 1652, costUsd: 0.0123 });
 	assert.deepEqual(summarizeUsage({ input: 0 }), { inputTokens: 0 });
-	assert.equal(MAX_CAPTURE_CHARS, 4000);
-	const id1 = createCallId();
-	const id2 = createCallId();
-	assert.match(id1, /^adv-/);
-	assert.notEqual(id1, id2);
-	const question = "q".repeat(MAX_CAPTURE_CHARS + 50);
-	const answer = "a".repeat(MAX_CAPTURE_CHARS + 80);
+	const id = createCallId();
+	assert.match(id, /^adv-/);
+	assert.notEqual(id, createCallId());
 	const record = buildCallRecord({
-		id: "adv-record",
-		kind: "tool",
-		question: `  ${question}  `,
-		outcome: "ok",
-		answer: `  ${answer}  `,
-		durationMs: 12.6,
-		model: "p/m",
-		provider: "p",
-		modelId: "m",
-		usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.01 } },
-		error: new Error("x".repeat(MAX_CAPTURE_CHARS + 10)),
-		timestamp: "2025-01-01T00:00:00.000Z",
+		id, timestamp, kind: "tool", outcome: "ok", question: ` ${"q".repeat(4050)} `, answer: ` ${"a".repeat(4080)} `,
+		durationMs: 12.6, model: "p/m", usage: { ...usage, unknown: "private" },
 	});
-	assert.equal(record.questionChars, question.length);
-	assert.equal(record.question.length, MAX_CAPTURE_CHARS + 1);
-	assert.ok(record.question.endsWith("…"));
-	assert.equal(record.answerChars, answer.length);
-	assert.equal(record.answer.length, MAX_CAPTURE_CHARS + 1);
-	assert.equal(record.error?.length, MAX_CAPTURE_CHARS + 1);
+	assert.equal(record.questionChars, 4050);
+	assert.equal(record.answerChars, 4080);
 	assert.equal(record.durationMs, 13);
-	assert.equal(record.injected, true);
-	assert.equal(record.label, "ask_advisor");
-	assert.equal(record.timestamp, "2025-01-01T00:00:00.000Z");
+	assert.equal(record.timestamp, timestamp);
+	assert.equal(kindLabel(record.kind), "ask_advisor");
+	assert.doesNotMatch(JSON.stringify(record), /qqq|aaa|private|injected/);
 });
 
 test("tool success wrapper records outcome, metadata and calling details", async () => {
 	const statuses: (string | undefined)[] = [];
 	const appended: AdvisorCallRecord[] = [];
-	const longQuestion = "q".repeat(MAX_CAPTURE_CHARS + 250);
-	const longAnswer = "a".repeat(MAX_CAPTURE_CHARS + 120);
-	const rawUsage = { input: 1240, output: 412, totalTokens: 1652, cost: { total: 0.0123 } };
-	let seenOpts: any;
 	let clock = 1000;
-	const attempt = await executeAdvisorCall({}, DEFAULT_CONFIG, {
-		question: ` ${longQuestion} `,
-		transcript: "",
-		kind: "tool",
-	}, {
-		callAdvisor: async (_ctx, _cfg, opts) => {
-			seenOpts = opts;
-			return { text: ` ${longAnswer} `, modelLabel: "p/m", provider: "p", modelId: "m", usage: rawUsage };
-		},
-		setStatus: (text) => statuses.push(text),
-		appendRecord: (record) => appended.push(record),
-		now: () => {
-			clock += 25;
-			return clock;
-		},
-		nextId: () => "adv-tool1",
+	const attempt = await executeAdvisorCall(ctx, DEFAULT_CONFIG, tool, {
+		callAdvisor: async (_, __, opts) => { assert.equal(opts.kind, "tool"); return answer; },
+		setStatus: (text) => statuses.push(text), appendRecord: (record) => appended.push(record),
+		now: () => clock += 25, nextId: () => "adv-tool1",
 	});
-	assert.equal(seenOpts.kind, "tool");
 	assert.equal(attempt.error, undefined);
-	assert.ok(attempt.result);
-	assert.equal(attempt.result.text, ` ${longAnswer} `);
-	const record = attempt.record;
-	assert.equal(record.id, "adv-tool1");
-	assert.equal(record.kind, "tool");
-	assert.equal(record.label, "ask_advisor");
-	assert.equal(record.outcome, "ok");
-	assert.equal(record.injected, true);
-	assert.equal(record.questionChars, longQuestion.length);
-	assert.equal(record.question.length, MAX_CAPTURE_CHARS + 1);
-	assert.ok(record.question.endsWith("…"));
-	assert.equal(record.answerChars, longAnswer.length);
-	assert.equal(record.answer.length, MAX_CAPTURE_CHARS + 1);
-	assert.deepEqual(record.usage, { inputTokens: 1240, outputTokens: 412, totalTokens: 1652, costUsd: 0.0123 });
-	assert.equal(record.provider, "p");
-	assert.equal(record.modelId, "m");
-	assert.equal(record.model, "p/m");
-	assert.equal(record.durationMs, 25);
-	assert.match(record.timestamp, /^\d{4}-\d{2}-\d{2}T/);
+	assert.equal(attempt.result?.text, answer.text);
+	assert.deepEqual(appended, [attempt.record]);
 	assert.deepEqual(statuses, ["adv-tool1 · asking…", undefined]);
-	assert.equal(appended.length, 1);
-	assert.deepEqual(appended[0], record);
-	const details = buildToolSuccessDetails("full question", attempt as any);
-	assert.equal(details.question, "full question");
-	assert.equal(details.advice, ` ${longAnswer} `);
-	assert.equal(details.model, "p/m");
-	assert.equal(details.callId, "adv-tool1");
-	assert.equal(details.outcome, "ok");
-	assert.equal(details.durationMs, 25);
-	assert.equal(details.answerChars, longAnswer.length);
-	assert.deepEqual(details.usage, record.usage);
+	assert.deepEqual(detailsFor(attempt.record), {
+		callId: "adv-tool1", toolCallId: "pi-1", timestamp: new Date(1025).toISOString(), kind: "tool", outcome: "ok",
+		questionChars: 16, answerChars: 14, durationMs: 25, model: "p/m",
+		usage: { inputTokens: 1240, outputTokens: 412, totalTokens: 1652, costUsd: 0.0123 },
+	});
+	assert.doesNotMatch(JSON.stringify(appended), /private/);
 });
 
-test("tool failure wrapper maps all outcomes, clears status and attaches error details", async () => {
-	const cases: Array<{ error: unknown; signalAborted?: boolean; outcome: string }> = [
-		{ error: new AdvisorCallError("error", "boom"), outcome: "error" },
-		{ error: new AdvisorCallError("aborted", "stopped"), outcome: "aborted" },
-		{ error: new AdvisorCallError("empty", "nothing"), outcome: "empty" },
-		{ error: Object.assign(new Error("aborted"), { name: "AbortError" }), outcome: "aborted" },
-		{ error: new Error("generic"), signalAborted: true, outcome: "aborted" },
-		{ error: new Error("generic"), outcome: "error" },
-		{ error: "plain", outcome: "error" },
-	];
-	for (const item of cases) {
+test("tool failure wrapper maps all outcomes, clears status and attaches safe error details", async () => {
+	for (const [error, outcome] of [
+		[new AdvisorCallError("error", "provider down"), "error"], [new AdvisorCallError("aborted", "stopped"), "aborted"],
+		[new AdvisorCallError("empty", "nothing"), "empty"], [Object.assign(new Error(), { name: "AbortError" }), "aborted"],
+		[new Error("private diagnostic"), "error"], ["private", "error"], [undefined, "error"],
+	] as const) {
 		const statuses: (string | undefined)[] = [];
 		const appended: AdvisorCallRecord[] = [];
-		const controller = new AbortController();
-		if (item.signalAborted) controller.abort();
-		const attempt = await executeAdvisorCall({}, DEFAULT_CONFIG, {
-			question: "q",
-			transcript: "",
-			kind: "tool",
-			signal: controller.signal,
-		}, {
-			callAdvisor: async () => {
-				throw item.error;
-			},
-			setStatus: (text) => statuses.push(text),
-			appendRecord: (record) => appended.push(record),
+		let clock = 0;
+		const attempt = await executeAdvisorCall(ctx, DEFAULT_CONFIG, tool, {
+			callAdvisor: async () => { throw error; }, setStatus: (text) => statuses.push(text),
+			appendRecord: (record) => appended.push(record), now: () => clock += 40, nextId: () => "adv-err",
 		});
 		assert.ok(attempt.error instanceof Error);
 		assert.equal(attempt.result, undefined);
-		assert.equal(attempt.record.outcome, item.outcome);
-		assert.equal(attempt.record.injected, false);
-		assert.equal(attempt.record.answer, "");
-		assert.equal(attempt.record.answerChars, 0);
-		assert.equal(attempt.record.question, "q");
-		assert.equal(attempt.record.questionChars, 1);
-		assert.equal(statuses.length, 2);
-		assert.match(statuses[0]!, / · asking…$/);
-		assert.equal(statuses[1], undefined);
-		assert.equal(appended.length, 1);
+		const details = detailsFor(attempt.record);
+		assert.equal(details.outcome, outcome);
+		assert.equal(details.answerChars, 0);
+		assert.equal(details.questionChars, 16);
+		assert.equal(details.callId, "adv-err");
+		assert.equal(details.durationMs, 40);
+		assert.doesNotMatch(JSON.stringify([details, appended, attempt.error.message]), /private/);
+		assert.deepEqual(statuses, ["adv-err · asking…", undefined]);
+		assert.deepEqual(appended, [attempt.record]);
 	}
-	let clock = 500;
-	const failure = await executeAdvisorCall({}, DEFAULT_CONFIG, {
-		question: "question",
-		transcript: "",
-		kind: "tool",
-	}, {
-		callAdvisor: async () => {
-			throw new AdvisorCallError("error", "provider down");
-		},
-		nextId: () => "adv-err",
-		now: () => {
-			clock += 40;
-			return clock;
-		},
-	});
-	const details = buildToolErrorDetails("question", failure as any);
-	assert.equal(details.question, "question");
-	assert.equal(details.error, "provider down");
-	assert.equal(details.callId, "adv-err");
-	assert.equal(details.outcome, "error");
-	assert.equal(details.durationMs, 40);
-	assert.equal(details.answerChars, 0);
 });
 
-test("wrapper status and append failures stay best-effort", async () => {
+test("wrapper status and append failures stay best-effort, never retry the provider", async () => {
 	const statuses: (string | undefined)[] = [];
-	const attempt = await executeAdvisorCall({}, DEFAULT_CONFIG, { question: "q", transcript: "", kind: "manual" }, {
-		callAdvisor: async () => ({ text: "ok", modelLabel: "p/m" }),
-		setStatus: (text) => {
-			statuses.push(text);
-			throw new Error("ui failure");
-		},
-		appendRecord: () => {
-			throw new Error("disk failure");
-		},
+	let calls = 0;
+	const attempt = await executeAdvisorCall(ctx, DEFAULT_CONFIG, tool, {
+		callAdvisor: async () => { calls++; return answer; },
+		setStatus: (text) => { statuses.push(text); throw new Error("ui failure"); },
+		appendRecord: () => { throw new Error("disk failure"); },
 	});
+	assert.equal(calls, 1);
 	assert.equal(attempt.record.outcome, "ok");
 	assert.equal(statuses.length, 2);
 	assert.equal(statuses[1], undefined);
@@ -222,270 +126,154 @@ test("wrapper status and append failures stay best-effort", async () => {
 test("manual calls share the wrapper and command-facing labels", async () => {
 	const records: AdvisorCallRecord[] = [];
 	const statuses: (string | undefined)[] = [];
-	const success = await executeAdvisorCall({}, DEFAULT_CONFIG, { question: "manual q", transcript: "", kind: "manual" }, {
-		callAdvisor: async () => ({
-			text: "manual advice",
-			modelLabel: "p/m",
-			provider: "p",
-			modelId: "m",
-			usage: { input: 10, output: 20, totalTokens: 30 },
-		}),
-		setStatus: (text) => statuses.push(text),
-		appendRecord: (record) => records.push(record),
-		nextId: () => "adv-manual1",
-		now: () => 0,
-	});
-	assert.equal(success.error, undefined);
-	assert.equal(success.result?.text, "manual advice");
-	assert.equal(success.record.kind, "manual");
-	assert.equal(success.record.label, "Manual");
-	assert.equal(success.record.outcome, "ok");
-	assert.equal(success.record.injected, true);
-	assert.deepEqual(success.record.usage, { inputTokens: 10, outputTokens: 20, totalTokens: 30 });
-	assert.deepEqual(statuses, ["adv-manual1 · asking…", undefined]);
-	assert.equal(records.length, 1);
-	const failed = await executeAdvisorCall({}, DEFAULT_CONFIG, { question: "manual q", transcript: "", kind: "manual" }, {
-		callAdvisor: async () => {
-			throw new AdvisorCallError("error", "provider down");
-		},
-		appendRecord: (record) => records.push(record),
-		nextId: () => "adv-manual2",
-	});
-	assert.equal(failed.record.kind, "manual");
-	assert.equal(failed.record.label, "Manual");
-	assert.equal(failed.record.outcome, "error");
-	assert.equal(failed.record.error, "provider down");
-	assert.equal(failed.record.injected, false);
-	assert.equal(failed.result, undefined);
-	assert.equal(failed.error?.message, "provider down");
+	const request = { kind: "manual", question: "manual q", transcript: "" } as const;
+	for (const success of [true, false]) {
+		const attempt = await executeAdvisorCall(ctx, DEFAULT_CONFIG, request, {
+			callAdvisor: async () => { if (success) return answer; throw new AdvisorCallError("error", "provider down"); },
+			setStatus: (text) => statuses.push(text), appendRecord: (record) => records.push(record), nextId: () => `adv-${success}`,
+		});
+		assert.equal(kindLabel(attempt.record.kind), "Manual");
+		assert.equal(attempt.record.outcome, success ? "ok" : "error");
+		assert.equal(attempt.result?.text, success ? answer.text : undefined);
+		assert.equal(attempt.error?.message, success ? undefined : "provider down");
+	}
+	assert.deepEqual(records[0]!.usage, summarizeUsage(usage));
 	assert.equal(records.length, 2);
+	assert.deepEqual(statuses, ["adv-true · asking…", undefined, "adv-false · asking…", undefined]);
 });
 
-test("auto advice uses the record question and enriched message details", async () => {
-	const calls: any[] = [];
+function automatic(text: string | Error) {
 	const records: AdvisorCallRecord[] = [];
 	const statuses: (string | undefined)[] = [];
-	const auto = new AutoAdvisor({
-		callAdvisor: async (ctx, cfg, opts) => {
-			calls.push(opts);
-			let clock = 500;
-			return executeAdvisorCall(ctx, cfg, opts, {
-				callAdvisor: async () => ({
-					text: "fix the failing command",
-					modelLabel: "p/m",
-					provider: "p",
-					modelId: "m",
-					usage: { input: 100, output: 50, totalTokens: 150, cost: { total: 0.002 } },
-				}),
-				setStatus: (text) => statuses.push(text),
-				appendRecord: (record) => records.push(record),
-				now: () => {
-					clock += 3400;
-					return clock;
-				},
-				nextId: () => "adv-auto1",
-			});
-		},
-	});
-	const cfg = { ...DEFAULT_CONFIG, auto: { ...DEFAULT_CONFIG.auto, toolErrorThreshold: 1, maxCallsPerRun: 1 } };
-	const ctx = { hasUI: false, sessionManager: { getBranch: () => [] } };
-	const event = { toolResults: [{ toolName: "bash", isError: true, content: "boom" }], outcome: "completed", entries: [] };
-	const result = await auto.onTurnEnd(event as never, ctx as never, cfg);
-	assert.equal(calls.length, 1);
-	assert.equal(calls[0].kind, "auto-error");
-	assert.equal(calls[0].suppressOk, true);
+	const questions: string[] = [];
+	const auto = new AutoAdvisor({ callAdvisor: (context, config, request) => {
+		questions.push(request.question);
+		let clock = 0;
+		return executeAdvisorCall(context, config, { ...request, transcript: "" }, {
+			callAdvisor: async () => { if (text instanceof Error) throw text; return { ...answer, text }; },
+			setStatus: (value) => statuses.push(value), appendRecord: (record) => records.push(record),
+			now: () => clock += 3400, nextId: () => `adv-auto${questions.length}`,
+		});
+	} });
+	return { auto, records, statuses, questions };
+}
+
+test("auto advice carries the matching call id and a reproducible decision without diagnostic copies", async () => {
+	const { auto, records, statuses, questions } = automatic("fix the failing command");
+	const result = await auto.onTurnEnd(failedTurn(), ctx, cfg);
 	assert.equal(records.length, 1);
 	const record = records[0]!;
 	assert.equal(record.kind, "auto-error");
-	assert.equal(record.label, "Tool error guidance");
 	assert.equal(record.outcome, "ok");
-	assert.equal(record.answer, "fix the failing command");
 	assert.equal(record.durationMs, 3400);
 	assert.deepEqual(statuses, ["adv-auto1 · reviewing…", undefined]);
-	assert.ok(result);
-	assert.equal(result.entries.length, 1);
-	const message = result.entries[0];
+	assert.match(questions[0]!, /tool calls are failing/i);
+	assert.doesNotMatch(questions[0]!, /private diagnostic/);
+	assert.equal(result?.entries?.length, 1);
+	const message = result?.entries?.[0];
+	assert.equal(message?.type, "custom_message");
 	assert.equal(message.customType, "advisor");
-	assert.equal(message.details.kind, "auto-error");
-	assert.equal(message.details.label, "Tool error guidance");
-	assert.equal(message.details.callId, "adv-auto1");
-	assert.equal(message.details.outcome, "ok");
-	assert.equal(message.details.durationMs, 3400);
-	assert.equal(message.details.answerChars, "fix the failing command".length);
-	assert.deepEqual(message.details.usage, { inputTokens: 100, outputTokens: 50, totalTokens: 150, costUsd: 0.002 });
-	assert.equal(message.details.question, record.question);
-	assert.match(record.question, /tool calls are failing/i);
-	assert.notEqual(message.details.question, "Tool calls are failing repeatedly");
+	assert.match(String(message.content), /fix the failing command/);
+	assert.deepEqual(message.details, detailsFor(record));
+	assert.equal(record.questionChars, questions[0]!.length);
+	assert.doesNotMatch(JSON.stringify([record, message.details]), /private|tool calls are failing|fix the failing command/);
+	const copy = structuredClone(record.auto!);
+	assert.equal(decideAuto(copy).kind, "auto-error");
+	assert.deepEqual(copy, record.auto);
+	assert.equal(questions.length, 1, "simulation never runs the advisor");
 });
 
-test("auto OK reply records ok-suppressed and injects no message", async () => {
-	const calls: any[] = [];
-	const records: AdvisorCallRecord[] = [];
-	const auto = new AutoAdvisor({
-		callAdvisor: async (ctx, cfg, opts) => {
-			calls.push(opts);
-			return executeAdvisorCall(ctx, cfg, opts, {
-				callAdvisor: async () => ({ text: "OK", modelLabel: "p/m" }),
-				appendRecord: (record) => records.push(record),
-				nextId: () => "adv-ok",
-			});
-		},
-	});
-	const cfg = { ...DEFAULT_CONFIG, auto: { ...DEFAULT_CONFIG.auto, toolErrorThreshold: 1 } };
-	const ctx = { hasUI: false, sessionManager: { getBranch: () => [] } };
-	const event = { toolResults: [{ toolName: "bash", isError: true, content: "boom" }], outcome: "completed", entries: [] };
-	const result = await auto.onTurnEnd(event as never, ctx as never, cfg);
-	assert.equal(result, undefined);
-	assert.equal(calls.length, 1);
-	assert.equal(calls[0].suppressOk, true);
+test("auto OK reply records ok-suppressed, injects nothing and never falls through to progress", async () => {
+	const { auto, records } = automatic("OK");
+	assert.equal(await auto.onTurnEnd(failedTurn(), ctx, cfg), undefined);
+	assert.equal(await auto.onTurnEnd(failedTurn(), ctx, cfg), undefined);
 	assert.equal(records.length, 1);
-	const record = records[0]!;
-	assert.equal(record.outcome, "ok-suppressed");
-	assert.equal(record.answer, "OK");
-	assert.equal(record.answerChars, 2);
-	assert.equal(record.injected, false);
+	assert.equal(records[0]?.outcome, "ok-suppressed");
+	assert.equal(records[0]?.answerChars, 2);
 });
 
 test("auto errors notify at most once, never throw and inject no message", async () => {
 	const notifications: string[] = [];
-	const records: AdvisorCallRecord[] = [];
-	let calls = 0;
-	const auto = new AutoAdvisor({
-		callAdvisor: async (ctx, cfg, opts) => {
-			calls++;
-			return executeAdvisorCall(ctx, cfg, opts, {
-				callAdvisor: async () => {
-					throw new AdvisorCallError("error", "provider down");
-				},
-				appendRecord: (record) => records.push(record),
-			});
-		},
-	});
-	const cfg = { ...DEFAULT_CONFIG, auto: { ...DEFAULT_CONFIG.auto, toolErrorThreshold: 1, everyNTurns: 1, maxCallsPerRun: 2 } };
-	const ctx = {
-		hasUI: true,
-		ui: { notify: (message: string) => notifications.push(message) },
-		sessionManager: { getBranch: () => [] },
-	};
-	const event = { toolResults: [{ toolName: "bash", isError: true, content: "boom" }], outcome: "completed", entries: [] };
-	const result = await auto.onTurnEnd(event as never, ctx as never, cfg);
-	assert.equal(result, undefined);
-	assert.equal(calls, 2);
-	assert.equal(records.length, 2);
-	assert.ok(records.every((record) => record.outcome === "error"));
+	const ui = { hasUI: true, ui: { notify: (text: string) => notifications.push(text) } } as never;
+	const { auto, records } = automatic(new AdvisorCallError("error", "private diagnostic"));
+	assert.equal(await auto.onTurnEnd(failedTurn(), ui, cfg), undefined);
+	assert.equal(records.length, 1, "the previous implementation spent both attempts in one turn");
+	await auto.onTurnEnd(failedTurn("turn-2"), ui, cfg);
+	await auto.onTurnEnd(failedTurn("turn-3"), ui, cfg);
+	assert.deepEqual(records.map((r) => [r.kind, r.outcome]), [["auto-error", "error"], ["auto-progress", "error"]]);
 	assert.equal(notifications.length, 1);
-	assert.match(notifications[0]!, /Auto advisor skipped: provider down/);
-	await auto.onTurnEnd(event as never, ctx as never, cfg);
-	assert.equal(notifications.length, 1);
-	const thrownNotifications: string[] = [];
-	const throwingAuto = new AutoAdvisor({
-		callAdvisor: async () => {
-			throw new Error("wrapper bug");
-		},
-	});
-	const thrownCtx = {
-		hasUI: true,
-		ui: { notify: (message: string) => thrownNotifications.push(message) },
-		sessionManager: { getBranch: () => [] },
-	};
-	const thrownResult = await throwingAuto.onTurnEnd(event as never, thrownCtx as never, { ...DEFAULT_CONFIG, auto: { ...DEFAULT_CONFIG.auto, toolErrorThreshold: 1 } });
-	assert.equal(thrownResult, undefined);
-	assert.equal(thrownNotifications.length, 1);
-	assert.match(thrownNotifications[0]!, /Auto advisor skipped: wrapper bug/);
+	const throwing = new AutoAdvisor({ callAdvisor: async () => { throw new Error("private wrapper bug"); } });
+	assert.equal(await throwing.onTurnEnd(failedTurn(), ui, cfg), undefined);
+	assert.equal(notifications.length, 2);
+	for (const message of notifications) {
+		assert.match(message, /Auto advisor skipped/);
+		assert.doesNotMatch(message, /private/);
+	}
 });
 
 test("formatting helpers and entry visibility rules", () => {
-	assert.equal(kindLabel("tool"), "ask_advisor");
-	assert.equal(kindLabel("manual"), "Manual");
-	assert.equal(kindLabel("auto-error"), "Tool error guidance");
-	assert.equal(kindLabel("auto-final"), "Final answer review");
-	assert.equal(kindLabel("auto-progress"), "Progress review");
-	assert.equal(formatDuration(840), "840ms");
-	assert.equal(formatDuration(3400), "3.4s");
-	assert.equal(formatDuration(65_000), "1m 5s");
-	assert.equal(formatDuration(120_000), "2m");
+	const kinds: AdvisorKind[] = ["tool", "manual", "auto-error", "auto-final", "auto-progress"];
+	assert.deepEqual(kinds.map(kindLabel), ["ask_advisor", "Manual", "Tool error guidance", "Final answer review", "Progress review"]);
+	assert.deepEqual([840, 3400, 65000, 120000].map(formatDuration), ["840ms", "3.4s", "1m 5s", "2m"]);
 	assert.equal(formatTokens(1240), "1,240");
 	assert.equal(formatTokens(412), "412");
-	const summaryRecord = buildCallRecord({
-		id: "adv-summary",
-		kind: "manual",
-		question: "q",
-		outcome: "ok",
-		answer: "x".repeat(186),
-		durationMs: 3400,
-		model: "p/m",
-		provider: "p",
-		modelId: "m",
-		usage: { input: 1240, output: 412, totalTokens: 1652 },
-	});
-	assert.equal(formatCallSummary(summaryRecord), "ok · p/m · 3.4s · in 1,240 / out 412 tok · 186 chars");
-	const noUsage = buildCallRecord({
-		id: "adv-no-usage",
-		kind: "manual",
-		question: "q",
-		outcome: "ok-suppressed",
-		answer: "OK",
-		durationMs: 840,
-		model: "p/m",
-	});
-	assert.equal(formatCallSummary(noUsage), "ok-suppressed · p/m · 840ms · 2 chars");
+	assert.equal(formatCallSummary({ outcome: "ok", model: "p/m", durationMs: 3400, usage: summarizeUsage(usage), answerChars: 186 }), "ok · p/m · 3.4s · in 1,240 / out 412 tok · 186 chars");
+	assert.equal(formatCallSummary({ outcome: "ok-suppressed", model: "p/m", durationMs: 840, answerChars: 2 }), "ok-suppressed · p/m · 840ms · 2 chars");
 	assert.equal(formatCallSummary({ outcome: "error", durationMs: 1200 }), "error · 1.2s");
 	assert.equal(formatCallSummary({ outcome: "ok", usage: { totalTokens: 42 } }), "ok · total 42 tok");
-	const visible = (kind: any, outcome: any) => shouldRenderEntry({ kind, outcome });
-	assert.equal(visible("tool", "ok"), false);
-	assert.equal(visible("tool", "error"), false);
-	assert.equal(visible("manual", "ok"), false);
-	assert.equal(visible("manual", "error"), true);
-	assert.equal(visible("manual", "ok-suppressed"), true);
-	assert.equal(visible("auto-final", "ok"), false);
-	assert.equal(visible("auto-final", "ok-suppressed"), true);
-	assert.equal(visible("auto-error", "error"), true);
-	assert.equal(visible("auto-progress", "empty"), true);
+	for (const kind of kinds) {
+		assert.equal(shouldRenderEntry({ kind, outcome: "ok" }), false);
+		for (const outcome of ["error", "ok-suppressed", "aborted", "empty"] as const) {
+			assert.equal(shouldRenderEntry({ kind, outcome }), kind !== "tool");
+		}
+	}
 });
 
-test("callAdvisor classifies response failures and returns provider metadata", async () => {
+test("callAdvisor classifies response failures and returns actual provider metadata", async () => {
 	const model = { provider: "p", id: "m" };
-	const ctxFor = (response: any, authenticated = true) => ({
-		model,
-		modelRegistry: {
-			find: () => model,
-			getAvailable: () => [model],
-			hasConfiguredAuth: () => authenticated,
-			streamSimple: () => ({ result: async () => response }),
-		},
-	});
-	const cfg = { ...DEFAULT_CONFIG, model: "p/m" };
-	const usage = { input: 10, output: 5, totalTokens: 15, cost: { total: 0.1 } };
-	const recorded: any[] = [];
-	const result = await callAdvisor(
-		ctxFor({ stopReason: "stop", content: [{ type: "text", text: " advice " }], provider: "p2", model: "m2", usage }) as any,
-		cfg,
-		{ question: "q", transcript: "", kind: "tool", suppressOk: true },
-		(record) => recorded.push(record),
-	);
-	assert.equal(result.text, "advice");
-	assert.equal(result.modelLabel, "p/m");
-	assert.equal(result.provider, "p2");
-	assert.equal(result.modelId, "m2");
-	assert.deepEqual(result.usage, usage);
-	assert.equal(recorded.length, 1);
-	assert.equal(recorded[0].provider, "p2");
-	assert.equal(recorded[0].model, "m2");
-	assert.deepEqual(recorded[0].usage, usage);
-	await assert.rejects(
-		() => callAdvisor(ctxFor({ stopReason: "error", errorMessage: "upstream", content: [] }) as any, cfg, { question: "q", transcript: "", kind: "tool" }),
-		(error: any) => error instanceof AdvisorCallError && error.outcome === "error" && error.message === "upstream",
-	);
-	await assert.rejects(
-		() => callAdvisor(ctxFor({ stopReason: "aborted", content: [] }) as any, cfg, { question: "q", transcript: "", kind: "tool" }),
-		(error: any) => error instanceof AdvisorCallError && error.outcome === "aborted",
-	);
-	await assert.rejects(
-		() => callAdvisor(ctxFor({ stopReason: "stop", content: [{ type: "text", text: "   " }] }) as any, cfg, { question: "q", transcript: "", kind: "tool" }),
-		(error: any) => error instanceof AdvisorCallError && error.outcome === "empty",
-	);
-	await assert.rejects(
-		() => callAdvisor(ctxFor({ stopReason: "stop", content: [] }, false) as any, cfg, { question: "q", transcript: "", kind: "tool" }),
-		(error: any) => error instanceof Error && !(error instanceof AdvisorCallError) && /authentication/.test(error.message),
-	);
+	const ctxFor = (response: unknown, authenticated = true) => ({
+		model, modelRegistry: { find: () => model, getAvailable: () => [model], hasConfiguredAuth: () => authenticated,
+			streamSimple: () => ({ result: async () => response }) },
+	} as never);
+	const response = { stopReason: "stop", content: [{ type: "text", text: " advice " }], provider: "p2", model: "m2", usage };
+	const recorded: unknown[] = [];
+	const result = await callAdvisor(ctxFor(response), DEFAULT_CONFIG, tool, (record) => recorded.push(record));
+	assert.deepEqual(result, { text: "advice", modelLabel: "p2/m2", provider: "p2", modelId: "m2", usage });
+	assert.deepEqual(JSON.parse(JSON.stringify(recorded)), [{ kind: "advisor", provider: "p2", model: "m2", note: "tool", usage }]);
+	for (const [stopReason, outcome] of [["error", "error"], ["aborted", "aborted"], ["stop", "empty"], ["length", "error"], ["pending", "error"]]) {
+		await assert.rejects(() => callAdvisor(ctxFor({ ...response, stopReason, errorMessage: "private", content: [{ type: "text", text: "   " }] }), DEFAULT_CONFIG, tool),
+			(error) => error instanceof AdvisorCallError && error.outcome === outcome && !error.message.includes("private"));
+	}
+	await assert.rejects(() => callAdvisor(ctxFor(response, false), DEFAULT_CONFIG, tool), /authentication/);
+});
+
+test("a timeout bounds an uncooperative provider; pre-cancelled calls never start", async () => {
+	let calls = 0;
+	for (const signal of [AbortSignal.abort(), undefined]) {
+		const attempt = await executeAdvisorCall(ctx, cfg, { ...tool, signal }, {
+			timeoutMs: 10, callAdvisor: () => { calls++; return new Promise(() => {}); },
+		});
+		assert.equal(attempt.record.outcome, signal ? "aborted" : "error");
+		assert.match(attempt.error!.message, signal ? /aborted/ : /timed out/);
+		assert.equal(calls, signal ? 0 : 1);
+	}
+});
+
+test("pure final review excludes progress, respects budget, and does not mutate its inputs", () => {
+	const evidence: AutoEvidence = { before: newRun(), policy: { ...cfg.auto, reviewFinalAnswer: true }, turn: { final: true, failures: 0, advisorUsed: false } };
+	const result = decideAuto(evidence);
+	assert.equal(result.kind, "auto-final");
+	assert.equal(result.state.calls, 1);
+	assert.equal(decideAuto({ ...evidence, before: result.state }).kind, undefined);
+	assert.equal(decideAuto({ ...evidence, policy: { ...evidence.policy, maxCallsPerRun: 0 } }).kind, undefined);
+	assert.deepEqual(evidence.before, newRun());
+});
+
+test("history joins out-of-order records by id, never trusts old injected flags or renders arbitrary historical data", () => {
+	const entry = (id: string) => ({ type: "custom", customType: "advisor-call", data: { kind: "tool", id, outcome: "ok", injected: true, question: "private", error: "private" } });
+	const branch = [entry("adv-one"), entry("adv-two"), { type: "message", message: { role: "toolResult", toolName: "ask_advisor", toolCallId: "tool-1", details: { callId: "adv-one" } } },
+		{ type: "custom", customType: "advisor-call", data: { label: "private", kind: "toString", outcome: "private", model: "\u001b[2Jprivate", usage: { costUsd: "private" } } }];
+	const rows = readHistory(branch as never);
+	assert.deepEqual(rows.map((r) => [r.id, r.outcome, r.result]), [[undefined, "unknown", "unknown"], ["adv-two", "ok", "unknown"], ["adv-one", "ok", "recorded"]]);
+	assert.doesNotMatch(JSON.stringify(rows), /private/);
 });

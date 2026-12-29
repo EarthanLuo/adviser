@@ -1,61 +1,56 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { THINKING_LEVELS } from "./config.ts";
 import { BASE_SYSTEM_PROMPT, buildAdvisorPrompt } from "./prompts.ts";
-import type { AdvisorConfig, AdvisorContextLike, AdvisorKind, AdvisorResult, ModelLike } from "./types.ts";
+import { contentText, safeText } from "./transcript.ts";
+import type { AdvisorConfig, AdvisorContextLike, AdvisorKind, AdvisorResult, AutoEvidence, FailureReason } from "./types.ts";
 
-export function resolveAdvisorModel(ctx: AdvisorContextLike, cfg: AdvisorConfig, providerOverride?: string): ModelLike {
-	const spec = cfg.model.trim();
-	const slash = spec.indexOf("/");
-	if (spec.length > 0 && (slash === 0 || slash === spec.length - 1)) {
-		throw new Error(`Invalid advisor model "${spec}". Expected "model-id" or "provider/model-id".`);
-	}
-	const specProvider = slash > 0 ? spec.slice(0, slash) : undefined;
-	const modelId = slash > 0 ? spec.slice(slash + 1) : spec;
-	const callProvider = providerOverride?.trim();
-	const cfgProvider = cfg.provider.trim();
-	if (cfgProvider && specProvider && cfgProvider !== specProvider) {
-		throw new Error(
-			`Advisor config conflict: "provider" is "${cfgProvider}" but "model" is "${spec}" (provider "${specProvider}"). Keep only one provider: use model "${modelId}" with provider "${cfgProvider}", or clear "provider" in ~/.pi/agent/advisor.json.`,
-		);
-	}
-	const effectiveProvider = callProvider || cfgProvider || specProvider;
-	const available = () => typeof ctx.modelRegistry.getAvailable === "function" ? ctx.modelRegistry.getAvailable() : [];
-	let model: ModelLike | undefined = ctx.model;
-	if (effectiveProvider) {
-		if (modelId) {
-			model = ctx.modelRegistry.find(effectiveProvider, modelId);
-			if (!model && callProvider) {
-				if (ctx.model) model = ctx.modelRegistry.find(callProvider, ctx.model.id);
-				if (!model) model = available().find((candidate) => candidate.provider === callProvider);
-			}
-			if (!model) {
-				throw new Error(`Advisor model "${effectiveProvider}/${modelId}" was not found. Check "provider"/"model" in ~/.pi/agent/advisor.json.`);
-			}
-		} else if (ctx.model && ctx.model.provider === effectiveProvider) {
-			model = ctx.model;
-		} else {
-			model = available().find((candidate) => candidate.provider === effectiveProvider);
-			if (!model) throw new Error(`No available model found for provider "${effectiveProvider}". Set "model" in ~/.pi/agent/advisor.json.`);
-		}
-	} else if (modelId && ctx.model) {
-		model = ctx.modelRegistry.find(ctx.model.provider, modelId);
-		if (!model) {
-			throw new Error(`Advisor model "${ctx.model.provider}/${modelId}" was not found. Set "provider" and "model" in ~/.pi/agent/advisor.json.`);
-		}
-	}
-	if (!model) throw new Error("No advisor model configured and no active session model is available.");
-	if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
-		throw new Error(`No configured authentication for advisor model ${model.provider}/${model.id}.`);
-	}
-	return model;
-}
+export const MAX_QUESTION = 12_000;
+export const MAX_CONTEXT = 20_000;
+export const MAX_ANSWER = 12_000;
 
+/** Only extension-authored diagnostics may cross the provider boundary. */
 export class AdvisorCallError extends Error {
 	readonly outcome: "error" | "aborted" | "empty";
+	readonly reason?: FailureReason;
+	readonly model?: string;
+	readonly usage?: unknown;
 
-	constructor(outcome: "error" | "aborted" | "empty", message: string) {
+	constructor(outcome: AdvisorCallError["outcome"], message: string, reason?: FailureReason, model?: string, usage?: unknown) {
 		super(message);
 		this.name = "AdvisorCallError";
 		this.outcome = outcome;
+		this.reason = reason;
+		this.model = model;
+		this.usage = usage;
 	}
+}
+
+export function resolveAdvisorModel(ctx: AdvisorContextLike, cfg: AdvisorConfig, providerOverride?: string) {
+	const spec = cfg.model.trim();
+	const slash = spec.indexOf("/");
+	if (spec && (slash === 0 || slash === spec.length - 1)) {
+		throw new AdvisorCallError("error", "Invalid advisor model. Expected model-id or provider/model-id.");
+	}
+	const prefix = slash > 0 ? spec.slice(0, slash) : "";
+	const id = slash > 0 ? spec.slice(slash + 1) : spec;
+	if (cfg.provider && prefix && cfg.provider !== prefix) {
+		throw new AdvisorCallError("error", "Advisor config conflict: provider and model prefix must agree.");
+	}
+	const override = providerOverride?.trim();
+	const provider = override || cfg.provider || prefix || ctx.model?.provider;
+	if (!provider) throw new AdvisorCallError("error", "Select an advisor or session model first.", "model");
+	const registry = ctx.modelRegistry;
+	let model = id ? registry.find(provider, id) : ctx.model?.provider === provider ? ctx.model : undefined;
+	// An explicit per-call provider may use a different catalog, never another provider.
+	if (!model && override && ctx.model) model = registry.find(override, ctx.model.id);
+	if (!model && (override || !id)) model = registry.getAvailable().find((item) => item.provider === provider && item.api !== "pi-virtual");
+	if (!model || model.provider !== provider) throw new AdvisorCallError("error", "Advisor model unavailable. Check provider and model in /advisor.", "model");
+	// A provider-only choice must not silently turn into a cross-provider route.
+	if (model.api === "pi-virtual" && (override || (!id && cfg.provider))) {
+		throw new AdvisorCallError("error", "Select a physical model for a provider override, or explicitly configure a router model.", "model");
+	}
+	if (!registry.hasConfiguredAuth(model)) throw new AdvisorCallError("error", "No configured authentication for the advisor model.", "authentication");
+	return model;
 }
 
 export interface CallAdvisorOptions {
@@ -65,60 +60,64 @@ export interface CallAdvisorOptions {
 	kind: AdvisorKind;
 	signal?: AbortSignal;
 	provider?: string;
-	suppressOk?: boolean;
+	toolCallId?: string;
+	auto?: AutoEvidence;
 }
 
 export function advisorSystemPrompt(cfg: AdvisorConfig): string {
 	return cfg.systemPromptAppend ? `${BASE_SYSTEM_PROMPT}\n\nAdditional instructions:\n${cfg.systemPromptAppend}` : BASE_SYSTEM_PROMPT;
 }
 
-/** Stream one advisor response; never exposes tools to the advisor model. */
+type UsageRecord = Parameters<ExtensionAPI["appendUsage"]>[0];
+
+/** Copy only Pi accounting fields; provider extras and diagnostics are not session data. */
+function accounting(usage: UsageRecord["usage"]): UsageRecord["usage"] {
+	const { input, output, cacheRead, cacheWrite, cacheWrite1h, reasoning, totalTokens, cost } = usage;
+	return {
+		input, output, cacheRead, cacheWrite, cacheWrite1h, reasoning, totalTokens,
+		cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total },
+	};
+}
+
+/** One tool-free provider request. No retries and no provider error bodies in results. */
 export async function callAdvisor(
-	ctx: AdvisorContextLike & {
-		thinkingLevel?: string;
-		modelRegistry: AdvisorContextLike["modelRegistry"] & {
-			streamSimple(model: ModelLike, context: unknown, options: unknown): { result(): Promise<any> };
-		};
-	},
+	ctx: AdvisorContextLike & { ui?: { notify(text: string, level: "warning"): void } },
 	cfg: AdvisorConfig,
 	opts: CallAdvisorOptions,
-	recordUsage?: (record: { kind: string; provider: string; model: string; usage: unknown; note: string }) => void,
+	recordUsage?: (record: UsageRecord) => void,
 ): Promise<AdvisorResult> {
 	const model = resolveAdvisorModel(ctx, cfg, opts.provider);
-	const thinking = cfg.thinking || ctx.thinkingLevel;
-	const userMessage = {
-		role: "user" as const,
-		content: [{ type: "text" as const, text: buildAdvisorPrompt(opts.question, opts.transcript, opts.extraContext) }],
-		timestamp: Date.now(),
-	};
-	const streamOptions: Record<string, unknown> = {};
-	if (thinking) streamOptions.reasoning = thinking;
-	if (opts.signal) streamOptions.signal = opts.signal;
-	const response = await ctx.modelRegistry.streamSimple(
-		model,
-		{ systemPrompt: advisorSystemPrompt(cfg), messages: [userMessage] },
-		streamOptions,
-	).result();
-	if (response.stopReason === "error") throw new AdvisorCallError("error", response.errorMessage || "Advisor model returned an error.");
-	if (response.stopReason === "aborted") throw new AdvisorCallError("aborted", "Advisor call was aborted.");
-	const text = response.content
-		.filter((part: { type?: string; text?: string }) => part.type === "text")
-		.map((part: { text: string }) => part.text)
-		.join("\n")
-		.trim();
-	if (!text) throw new AdvisorCallError("empty", "Advisor returned an empty response.");
-	const provider = response.provider ?? model.provider;
-	const modelId = response.model ?? model.id;
-	try {
-		recordUsage?.({
-			kind: "advisor",
-			provider,
-			model: modelId,
-			usage: response.usage,
-			note: opts.kind,
-		});
-	} catch {
-		// Usage accounting is best-effort.
+	if (model.api === "pi-virtual") ctx.ui?.notify("Advisor is using the selected Pi router. It may dispatch to a different provider.", "warning");
+	const level = THINKING_LEVELS.find((value) => value === (cfg.thinking || ctx.thinkingLevel));
+	const content = buildAdvisorPrompt(opts.question, opts.transcript, opts.extraContext);
+	const response = await ctx.modelRegistry.streamSimple(model, {
+		systemPrompt: advisorSystemPrompt(cfg),
+		messages: [{ role: "user", content: [{ type: "text", text: content }], timestamp: Date.now() }],
+	}, {
+		reasoning: level === "off" ? undefined : level,
+		signal: opts.signal,
+		maxRetries: 0,
+		maxTokens: Math.min(model.maxTokens || 8192, 8192),
+	}).result();
+	opts.signal?.throwIfAborted();
+	const provider = response.provider || model.provider;
+	const modelId = response.model || model.id;
+	const label = `${provider}/${modelId}`;
+	const usage = response.usage;
+	if (usage) {
+		try {
+			recordUsage?.({ kind: "advisor", provider, model: modelId, usage: accounting(usage), note: opts.kind });
+		} catch {
+			// A usage write must not cause a second provider request.
+		}
 	}
-	return { text, modelLabel: `${model.provider}/${model.id}`, provider, modelId, usage: response.usage };
+	if (response.stopReason === "aborted") throw new AdvisorCallError("aborted", "Advisor call was aborted.", undefined, label, usage);
+	if (response.stopReason !== "stop") {
+		const reason = response.stopReason === "length" ? "Advisor hit the output limit." : "Advisor did not return a completed response.";
+		throw new AdvisorCallError("error", reason, response.stopReason === "length" ? "limit" : "provider", label, usage);
+	}
+	const text = safeText(contentText(response.content)).trim();
+	if (!text) throw new AdvisorCallError("empty", "Advisor returned an empty response.", undefined, label, usage);
+	if (text.length > MAX_ANSWER) throw new AdvisorCallError("error", "Advisor response exceeded the character limit.", "limit", label, usage);
+	return { text, modelLabel: label, provider, modelId, usage };
 }

@@ -1,14 +1,10 @@
-import { AdvisorCallError, type CallAdvisorOptions } from "./model.ts";
-import { isOkReply, truncate } from "./transcript.ts";
+import { randomUUID } from "node:crypto";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AdvisorCallError, MAX_CONTEXT, MAX_QUESTION, type CallAdvisorOptions } from "./model.ts";
+import { buildTranscript, isOkReply, safeText, type Conversation } from "./transcript.ts";
 import type {
-	AdvisorCallAttempt,
-	AdvisorCallRecord,
-	AdvisorConfig,
-	AdvisorKind,
-	AdvisorOutcome,
-	AdvisorResult,
-	AdvisorToolDetails,
-	AdvisorUsageSummary,
+	AdvisorCallAttempt, AdvisorCallRecord, AdvisorConfig, AdvisorDetails, AdvisorKind, AdvisorOutcome,
+	AdvisorResult, AdvisorUsageSummary, AutoEvidence,
 } from "./types.ts";
 
 export const KIND_LABELS: Record<AdvisorKind, string> = {
@@ -23,195 +19,167 @@ export function kindLabel(kind: AdvisorKind): string {
 	return KIND_LABELS[kind];
 }
 
-export const MAX_CAPTURE_CHARS = 4000;
-
-let callCounter = 0;
-
 export function createCallId(): string {
-	callCounter = (callCounter + 1) % 0xffff;
-	const random = Math.floor(Math.random() * 0xffff).toString(36).padStart(3, "0");
-	return `adv-${random}${callCounter.toString(36)}`;
+	return `adv-${randomUUID().slice(0, 18)}`;
 }
 
-function finiteNumber(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+export function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 export function summarizeUsage(raw: unknown): AdvisorUsageSummary | undefined {
 	if (!raw || typeof raw !== "object") return undefined;
 	const usage = raw as Record<string, unknown>;
-	const cost = usage.cost && typeof usage.cost === "object" ? (usage.cost as Record<string, unknown>) : undefined;
-	const inputTokens = finiteNumber(usage.input);
-	const outputTokens = finiteNumber(usage.output);
-	const totalTokens = finiteNumber(usage.totalTokens);
-	const costUsd = finiteNumber(cost?.total);
+	const cost = usage.cost as { total?: unknown } | undefined;
 	const summary: AdvisorUsageSummary = {};
-	if (inputTokens !== undefined) summary.inputTokens = inputTokens;
-	if (outputTokens !== undefined) summary.outputTokens = outputTokens;
-	if (totalTokens !== undefined) summary.totalTokens = totalTokens;
-	if (costUsd !== undefined) summary.costUsd = costUsd;
-	return Object.keys(summary).length > 0 ? summary : undefined;
+	const input = finiteNumber(usage.input);
+	const output = finiteNumber(usage.output);
+	const total = finiteNumber(usage.totalTokens);
+	const usd = finiteNumber(cost?.total);
+	if (input !== undefined) summary.inputTokens = input;
+	if (output !== undefined) summary.outputTokens = output;
+	if (total !== undefined) summary.totalTokens = total;
+	if (usd !== undefined) summary.costUsd = usd;
+	return Object.keys(summary).length ? summary : undefined;
 }
 
-export interface ClassifyOutcomeInput {
-	text?: string;
-	suppressOk?: boolean;
-	error?: unknown;
-	signalAborted?: boolean;
-}
-
-export function classifyOutcome(input: ClassifyOutcomeInput): AdvisorOutcome {
+export function classifyOutcome(input: { text?: string; suppressOk?: boolean; error?: unknown; signalAborted?: boolean }): AdvisorOutcome {
 	const { text, suppressOk, error, signalAborted } = input;
-	if (error !== undefined) {
-		if (error instanceof AdvisorCallError) return error.outcome;
-		if (signalAborted || (error instanceof Error && error.name === "AbortError")) return "aborted";
-		return "error";
-	}
-	if (suppressOk && isOkReply(text ?? "")) return "ok-suppressed";
-	return "ok";
+	if (signalAborted || (error instanceof Error && error.name === "AbortError")) return "aborted";
+	if (error instanceof AdvisorCallError) return error.outcome;
+	if (error !== undefined) return "error";
+	if (!text?.trim()) return "empty";
+	return suppressOk && isOkReply(text) ? "ok-suppressed" : "ok";
 }
 
-export interface CallRecordInput {
-	id: string;
-	kind: AdvisorKind;
-	label?: string;
-	question: string;
-	outcome: AdvisorOutcome;
-	answer?: string;
-	durationMs: number;
-	model?: string;
-	provider?: string;
-	modelId?: string;
-	usage?: unknown;
-	error?: unknown;
-	timestamp?: string;
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-export function buildCallRecord(input: CallRecordInput): AdvisorCallRecord {
-	const trimmedQuestion = input.question.trim();
-	const trimmedAnswer = (input.answer ?? "").trim();
+export function buildCallRecord(input: {
+	id: string; timestamp: string; kind: AdvisorKind; outcome: AdvisorOutcome; question: string; answer?: string;
+	durationMs: number; model?: string; usage?: unknown; toolCallId?: string; auto?: AutoEvidence; reason?: AdvisorCallRecord["reason"];
+}): AdvisorCallRecord {
 	const usage = summarizeUsage(input.usage);
-	const error = input.error === undefined ? undefined : truncate(errorMessage(input.error), MAX_CAPTURE_CHARS);
 	return {
 		id: input.id,
-		timestamp: input.timestamp ?? new Date().toISOString(),
+		timestamp: input.timestamp,
 		kind: input.kind,
-		label: input.label ?? kindLabel(input.kind),
 		outcome: input.outcome,
-		question: truncate(trimmedQuestion, MAX_CAPTURE_CHARS),
-		questionChars: trimmedQuestion.length,
-		answer: truncate(trimmedAnswer, MAX_CAPTURE_CHARS),
-		answerChars: trimmedAnswer.length,
-		...(input.model ? { model: input.model } : {}),
-		...(input.provider ? { provider: input.provider } : {}),
-		...(input.modelId ? { modelId: input.modelId } : {}),
+		...(input.reason ? { reason: input.reason } : {}),
+		questionChars: input.question.trim().length,
+		answerChars: input.answer?.trim().length ?? 0,
 		durationMs: Math.max(0, Math.round(input.durationMs)),
+		...(input.toolCallId && input.toolCallId.length <= 512 ? { toolCallId: input.toolCallId } : {}),
+		...(input.model ? { model: safeText(input.model).slice(0, 256) } : {}),
 		...(usage ? { usage } : {}),
-		...(error !== undefined ? { error } : {}),
-		injected: input.outcome === "ok",
+		...(input.auto ? { auto: input.auto } : {}),
 	};
 }
 
+export function detailsFor({ id, auto: _auto, ...metadata }: AdvisorCallRecord): AdvisorDetails {
+	return { callId: id, ...metadata };
+}
+
+export function advisorMessage(attempt: { record: AdvisorCallRecord; result: AdvisorResult }, intro: string, instruction?: string) {
+	return {
+		type: "custom_message" as const,
+		customType: "advisor",
+		content: [intro, attempt.result.text, instruction].filter(Boolean).join("\n\n"),
+		display: true,
+		details: detailsFor(attempt.record),
+	};
+}
+
+interface AdvisorRequest extends Omit<CallAdvisorOptions, "transcript"> {
+	includeConversation?: boolean;
+	conversation?: Conversation;
+}
+
+export type Ask = (ctx: ExtensionContext, cfg: AdvisorConfig, request: AdvisorRequest) => Promise<AdvisorCallAttempt>;
+
+/** Validate before reading the projection. Pi tool_call handlers may change already validated arguments. */
+export function prepareCall(ctx: ExtensionContext, cfg: AdvisorConfig, request: AdvisorRequest, owner: AbortSignal): CallAdvisorOptions {
+	const { conversation, includeConversation, signal, ...options } = request;
+	const question = safeText(options.question).trim();
+	if (!question || question.length > MAX_QUESTION) throw new AdvisorCallError("error", `Provide a question of 1–${MAX_QUESTION} characters.`);
+	if (options.extraContext !== undefined && (typeof options.extraContext !== "string" || options.extraContext.length > MAX_CONTEXT)) {
+		throw new AdvisorCallError("error", `Context must be text of at most ${MAX_CONTEXT} characters.`);
+	}
+	if (includeConversation !== undefined && typeof includeConversation !== "boolean") throw new AdvisorCallError("error", "Expected a boolean includeConversation.");
+	if (options.provider !== undefined && (typeof options.provider !== "string" || !/^[^\s/\x00-\x1f\x7f]{1,128}$/.test(options.provider))) {
+		throw new AdvisorCallError("error", "Expected a provider id.");
+	}
+	const signals = [owner, signal, ctx.signal].filter((value): value is AbortSignal => !!value);
+	const combined = AbortSignal.any(signals);
+	const transcript = includeConversation === false || combined.aborted ? ""
+		: buildTranscript(conversation ?? ctx.sessionManager.buildSessionProjection().messages, cfg.maxTranscriptChars);
+	return { ...options, question, transcript, signal: combined };
+}
+
 export interface AdvisorCallExecutionDeps {
-	callAdvisor: (ctx: any, cfg: AdvisorConfig, opts: CallAdvisorOptions) => Promise<AdvisorResult>;
+	callAdvisor: (ctx: ExtensionContext, cfg: AdvisorConfig, opts: CallAdvisorOptions) => Promise<AdvisorResult>;
 	setStatus?: (text: string | undefined) => void;
 	appendRecord?: (record: AdvisorCallRecord) => void;
 	now?: () => number;
 	nextId?: () => string;
+	timeoutMs?: number;
 }
 
-function isAutoKind(kind: AdvisorKind): boolean {
-	return kind.startsWith("auto");
+/** Stop waiting even when a provider ignores cancellation. The transport also checks the signal before accounting. */
+async function request(
+	ctx: ExtensionContext, cfg: AdvisorConfig, opts: CallAdvisorOptions, deps: AdvisorCallExecutionDeps,
+): Promise<AdvisorResult> {
+	const deadline = new AbortController();
+	const signal = opts.signal ? AbortSignal.any([opts.signal, deadline.signal]) : deadline.signal;
+	const timeout = setTimeout(() => deadline.abort(), deps.timeoutMs ?? 90_000);
+	let cancel!: () => void;
+	try {
+		signal.throwIfAborted();
+		const cancelled = new Promise<never>((_, reject) => {
+			cancel = () => reject(deadline.signal.aborted
+				? new AdvisorCallError("error", "Advisor timed out; provider completion is unknown.", "timeout")
+				: new AdvisorCallError("aborted", "Advisor call was aborted."));
+			signal.addEventListener("abort", cancel, { once: true });
+		});
+		return await Promise.race([deps.callAdvisor(ctx, cfg, { ...opts, signal }), cancelled]);
+	} finally {
+		clearTimeout(timeout);
+		if (cancel) signal.removeEventListener("abort", cancel);
+	}
 }
 
-/** Run one advisor call, record its outcome and never throw from the model call. */
+/** All entry points produce exactly one outcome. A receipt is not proof of delivery. */
 export async function executeAdvisorCall(
-	ctx: any,
-	cfg: AdvisorConfig,
-	opts: CallAdvisorOptions,
-	deps: AdvisorCallExecutionDeps,
+	ctx: ExtensionContext, cfg: AdvisorConfig, opts: CallAdvisorOptions, deps: AdvisorCallExecutionDeps,
 ): Promise<AdvisorCallAttempt> {
 	const id = (deps.nextId ?? createCallId)();
 	const now = deps.now ?? Date.now;
 	const startedAt = now();
-	const setStatus = (text: string | undefined): void => {
-		try {
-			deps.setStatus?.(text);
-		} catch {
-			// Status is best-effort UI state.
-		}
+	const status = (text: string | undefined): void => {
+		try { deps.setStatus?.(text); } catch { /* Optional UI. */ }
 	};
-	setStatus(`${id} · ${isAutoKind(opts.kind) ? "reviewing" : "asking"}…`);
+	const automatic = opts.kind.startsWith("auto-");
+	status(`${id} · ${automatic ? "reviewing" : "asking"}…`);
 	let result: AdvisorResult | undefined;
-	let failure: unknown;
-	let failed = false;
+	let failure: AdvisorCallError | undefined;
 	try {
-		result = await deps.callAdvisor(ctx, cfg, opts);
+		result = await request(ctx, cfg, opts, deps);
+		if (!result.text.trim()) throw new AdvisorCallError("empty", "Advisor returned an empty response.");
 	} catch (error) {
-		failed = true;
-		failure = error;
+		if (opts.signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+			failure = new AdvisorCallError("aborted", "Advisor call was aborted.");
+		} else {
+			failure = error instanceof AdvisorCallError ? error : new AdvisorCallError("error", "Advisor request failed. Check model and authentication.", "provider");
+		}
 	} finally {
-		setStatus(undefined);
+		status(undefined);
 	}
-	const error = failed ? (failure instanceof Error ? failure : new Error(String(failure))) : undefined;
-	const outcome = classifyOutcome({
-		text: result?.text,
-		suppressOk: opts.suppressOk,
-		error,
-		signalAborted: opts.signal?.aborted === true,
-	});
+	const outcome = classifyOutcome({ text: result?.text, suppressOk: automatic, error: failure });
 	const record = buildCallRecord({
-		id,
-		kind: opts.kind,
-		question: opts.question,
-		outcome,
-		answer: result?.text,
-		durationMs: Math.max(0, now() - startedAt),
-		model: result?.modelLabel,
-		provider: result?.provider,
-		modelId: result?.modelId,
-		usage: result?.usage,
-		error,
+		id, timestamp: new Date(startedAt).toISOString(), kind: opts.kind, toolCallId: opts.toolCallId, auto: opts.auto,
+		question: opts.question, outcome, answer: result?.text, durationMs: now() - startedAt,
+		model: result?.modelLabel ?? failure?.model, usage: result?.usage ?? failure?.usage, reason: failure?.reason,
 	});
-	try {
-		deps.appendRecord?.(record);
-	} catch {
-		// Audit persistence is best-effort.
-	}
-	if (error === undefined && result !== undefined) return { record, result };
-	return { record, error: error ?? new Error("Advisor call failed.") };
-}
-
-export function buildToolSuccessDetails(question: string, attempt: { record: AdvisorCallRecord; result: AdvisorResult }): AdvisorToolDetails {
-	const { record, result } = attempt;
-	return {
-		question,
-		advice: result.text,
-		model: result.modelLabel,
-		callId: record.id,
-		outcome: record.outcome,
-		durationMs: record.durationMs,
-		answerChars: record.answerChars,
-		...(record.usage ? { usage: record.usage } : {}),
-	};
-}
-
-export function buildToolErrorDetails(question: string, attempt: { record: AdvisorCallRecord; error: Error }): AdvisorToolDetails {
-	const { record, error } = attempt;
-	return {
-		question,
-		error: error.message,
-		callId: record.id,
-		outcome: record.outcome,
-		durationMs: record.durationMs,
-		...(record.model ? { model: record.model } : {}),
-		answerChars: record.answerChars,
-		...(record.usage ? { usage: record.usage } : {}),
-	};
+	try { deps.appendRecord?.(record); } catch { /* Pi may already have accepted the write. Never retry. */ }
+	if (failure || !result) return { record, error: failure ?? new Error("Advisor call failed.") };
+	return { record, result };
 }
 
 export function formatDuration(ms: number): string {
@@ -228,29 +196,21 @@ export function formatTokens(n: number): string {
 	return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-export interface CallSummaryInput {
-	outcome: AdvisorOutcome;
-	model?: string;
-	provider?: string;
-	modelId?: string;
-	durationMs?: number;
-	answerChars?: number;
-	usage?: AdvisorUsageSummary;
-}
+export type CallSummary = { outcome: AdvisorOutcome | "unknown" } & Partial<Pick<AdvisorCallRecord, "model" | "durationMs" | "answerChars" | "usage" | "reason">>;
 
-export function formatCallSummary(input: CallSummaryInput | AdvisorCallRecord): string {
+export function formatCallSummary(input: CallSummary): string {
 	const parts: string[] = [input.outcome];
-	const model = input.provider && input.modelId ? `${input.provider}/${input.modelId}` : input.model;
-	if (model) parts.push(model);
-	if (typeof input.durationMs === "number") parts.push(formatDuration(input.durationMs));
+	if (input.reason) parts.push(input.reason);
+	if (input.model) parts.push(input.model);
+	if (input.durationMs !== undefined) parts.push(formatDuration(input.durationMs));
 	if (input.usage) {
 		const tokens: string[] = [];
-		if (typeof input.usage.inputTokens === "number") tokens.push(`in ${formatTokens(input.usage.inputTokens)}`);
-		if (typeof input.usage.outputTokens === "number") tokens.push(`out ${formatTokens(input.usage.outputTokens)}`);
+		if (input.usage.inputTokens !== undefined) tokens.push(`in ${formatTokens(input.usage.inputTokens)}`);
+		if (input.usage.outputTokens !== undefined) tokens.push(`out ${formatTokens(input.usage.outputTokens)}`);
 		if (tokens.length > 0) parts.push(`${tokens.join(" / ")} tok`);
-		else if (typeof input.usage.totalTokens === "number") parts.push(`total ${formatTokens(input.usage.totalTokens)} tok`);
+		else if (input.usage.totalTokens !== undefined) parts.push(`total ${formatTokens(input.usage.totalTokens)} tok`);
 	}
-	if (typeof input.answerChars === "number") parts.push(`${input.answerChars} chars`);
+	if (input.answerChars !== undefined) parts.push(`${input.answerChars} chars`);
 	return parts.join(" · ");
 }
 

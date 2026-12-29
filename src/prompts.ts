@@ -1,4 +1,4 @@
-import { contentText, truncate } from "./transcript.ts";
+import { truncate } from "./transcript.ts";
 import type { FailedToolResult } from "./types.ts";
 
 export const BASE_SYSTEM_PROMPT = `You are "Advisor", an independent senior software engineering advisor consulted by another AI coding agent.
@@ -28,21 +28,19 @@ export function buildFinalReviewQuestion(lastUserRequest: string, assistantAnswe
 		"Otherwise, list only the concrete problems the assistant must fix (correctness, missing requirements, risky assumptions, verification gaps). Do not praise or restate what is fine. Keep it under 150 words.",
 		"",
 		"<latest_user_request>",
-		lastUserRequest || "(unknown)",
+		truncate(lastUserRequest, 4000) || "(unknown)",
 		"</latest_user_request>",
 		"",
 		"<assistant_response>",
-		assistantAnswer || "(empty)",
+		truncate(assistantAnswer, 7000) || "(empty)",
 		"</assistant_response>",
 	].join("\n");
 }
 
 export function buildErrorQuestion(failedResults: readonly FailedToolResult[]): string {
-	const details = failedResults.length > 0
-		? failedResults.map((result) => `[${result.toolName ?? "tool"} ERROR]\n${truncate(contentText(result.content), 1500)}`).join("\n\n")
-		: "(see conversation excerpt for the failed tool results)";
+	const details = failedResults.slice(-50).map((result) => `[${truncate(result.toolName ?? "tool", 100)} ERROR]`).join("\n");
 	return [
-		"The agent's tool calls are failing. Analyze the errors and give concrete advice to fix the problem or change approach.",
+		"The agent's tool calls are failing. Suggest a change of approach. Raw tool output is withheld; do not invent diagnostics.",
 		"Reply with exactly OK if there is no useful advice.",
 		"",
 		"<failed_tool_results>",

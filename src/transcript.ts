@@ -1,92 +1,60 @@
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { stripVTControlCharacters } from "node:util";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+export type Conversation = Readonly<ReturnType<ExtensionContext["sessionManager"]["buildSessionProjection"]>["messages"]>;
+
+/** Strip terminal commands, non-printing controls and directional overrides before display. */
+export function safeText(text: unknown): string {
+	if (typeof text !== "string") return "";
+	return stripVTControlCharacters(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
+}
 
 export function contentText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const block of content) {
-		if (block && typeof block === "object" && (block as { type?: string }).type === "text" && typeof (block as { text?: unknown }).text === "string") {
-			parts.push((block as { text: string }).text);
-		}
-	}
-	return parts.join("\n");
+	return content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
 }
 
 export function truncate(text: string, max: number): string {
 	const clean = text.trim();
-	return clean.length <= max ? clean : `${clean.slice(0, max)}…`;
+	return clean.length <= max ? clean : `${clean.slice(0, max - 1)}…`;
 }
 
-export function buildTranscript(entries: readonly SessionEntry[], maxChars: number): string {
+function excerpt(message: Conversation[number]): string {
+	switch (message.role) {
+		// Summaries can quote tool output or conversations from an abandoned branch.
+		case "compactionSummary": return "[Earlier conversation summary withheld]";
+		case "branchSummary": return "[Branch summary withheld]";
+		case "user": return `User: ${truncate(contentText(message.content), 4000)}`;
+		case "assistant": {
+			const tools = message.content.filter((part) => part.type === "toolCall").map((part) => `-> ${part.name}`);
+			return `Assistant: ${[truncate(contentText(message.content), 4000), ...tools].filter(Boolean).join("\n")}`;
+		}
+		case "toolResult": return `Tool ${message.toolName}: ${message.isError ? "ERROR" : "completed"}`;
+		default: return "";
+	}
+}
+
+/** Use Pi's edited/compacted projection. Never forward raw tool arguments, output, or extension notes. */
+export function buildTranscript(messages: Conversation, maxChars: number): string {
+	if (maxChars <= 0) return "";
 	const chunks: string[] = [];
-	for (const entry of entries) {
-		if (entry.type === "compaction") {
-			chunks.push(`[Earlier conversation summary]\n${entry.summary}`);
-			continue;
-		}
-		if (entry.type === "branch_summary") {
-			const summary = (entry as { summary?: string }).summary;
-			if (summary) chunks.push(`[Branch summary]\n${summary}`);
-			continue;
-		}
-		if (entry.type === "custom_message") {
-			const text = contentText(entry.content).trim();
-			if (text) chunks.push(`[${entry.customType || "note"}]\n${truncate(text, 2000)}`);
-			continue;
-		}
-		if (entry.type !== "message") continue;
-		const message = entry.message as { role?: string; content?: unknown; toolName?: string; isError?: boolean; customType?: string };
-		const text = contentText(message.content).trim();
-		if (message.role === "user") {
-			if (text) chunks.push(`User: ${truncate(text, 4000)}`);
-			continue;
-		}
-		if (message.role === "assistant") {
-			const toolCalls: string[] = [];
-			if (Array.isArray(message.content)) {
-				for (const part of message.content) {
-					const block = part as { type?: string; name?: string; arguments?: unknown };
-					if (block?.type !== "toolCall" || typeof block.name !== "string") continue;
-					let args = "{}";
-					try {
-						args = JSON.stringify(block.arguments ?? {});
-					} catch {
-						// Keep fallback empty args for circular values.
-					}
-					toolCalls.push(`-> ${block.name}(${truncate(args, 400)})`);
-				}
-			}
-			const body = [text ? truncate(text, 4000) : "", toolCalls.length ? toolCalls.join("\n") : ""].filter(Boolean).join("\n");
-			if (body) chunks.push(`Assistant: ${body}`);
-			continue;
-		}
-		if (message.role === "toolResult") {
-			const isError = message.isError === true;
-			chunks.push(`Tool ${message.toolName ?? "tool"}${isError ? " ERROR" : ""}: ${truncate(text || "(no output)", isError ? 1500 : 500)}`);
-			continue;
-		}
-		if (message.role === "custom" && text) chunks.push(`[${message.customType ?? "note"}]\n${truncate(text, 1500)}`);
+	let size = 0;
+	for (let i = messages.length - 1; i >= 0 && size <= maxChars; i--) {
+		const text = safeText(excerpt(messages[i]!)).trim();
+		if (!text) continue;
+		size += text.length + (chunks.length ? 2 : 0);
+		chunks.push(text);
 	}
-	const transcript = chunks.join("\n\n").trim();
-	if (transcript.length <= maxChars) return transcript;
-	return `...(earlier transcript truncated)...\n\n${transcript.slice(transcript.length - maxChars)}`;
+	const transcript = chunks.reverse().join("\n\n");
+	if (size <= maxChars) return transcript;
+	const marker = "...(earlier transcript truncated)...\n\n";
+	return maxChars <= marker.length ? transcript.slice(-maxChars) : marker + transcript.slice(marker.length - maxChars);
 }
 
-export function getLastUserRequest(entries: readonly SessionEntry[]): string {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index]!;
-		if (entry.type !== "message") continue;
-		const message = entry.message as { role?: string; content?: unknown };
-		if (message.role !== "user") continue;
-		const text = contentText(message.content).trim();
-		if (text) return text;
-	}
-	return "";
-}
-
-export function messageHasToolCalls(message: unknown): boolean {
-	const content = (message as { content?: unknown })?.content;
-	return Array.isArray(content) && content.some((part) => (part as { type?: string })?.type === "toolCall");
+export function getLastUserRequest(messages: Conversation): string {
+	const request = messages.findLast((message) => message.role === "user");
+	return request ? contentText(request.content).trim() : "";
 }
 
 export function isOkReply(text: string): boolean {
